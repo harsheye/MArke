@@ -71,13 +71,110 @@ pub(super) fn backup(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElemen
 }
 
 #[cfg(marke_intents)]
-pub(super) fn window_switcher(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+pub(super) fn window_switcher_mode_options() -> Vec<(crate::settings::WindowSwitcherMode, Cow<'static, str>)> {
+    use crate::settings::WindowSwitcherMode;
+    vec![
+        (WindowSwitcherMode::Off, Cow::Borrowed("Off")),
+        (WindowSwitcherMode::Active, Cow::Borrowed("Active windows only")),
+        (WindowSwitcherMode::All, Cow::Borrowed("Active + background windows")),
+    ]
+}
+
+#[cfg(marke_intents)]
+pub(super) fn window_switcher(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents;
+    use crate::settings::WindowSwitcherMode;
+    let enabled = p.s.mac_window_switcher.is_enabled();
+    let desc = if !cfg!(test) && enabled && !intents::switcher_accessible() {
+        "Accessibility permission is needed for Option-Tab. Click Configure… to open Accessibility settings."
+    } else {
+        "Use Option-Tab to switch windows. Active shows foreground windows on the current Space (Full Screen shows only that app); Background adds minimized, hidden, and other Space windows."
+    };
     card(
         Icon::Window,
         t!("settings.mac_window_switcher"),
-        Some(Cow::Borrowed("Use Option-Tab to switch windows. Choose which windows appear and enable previews.")),
-        super::rows::text_button("mac-window-switcher", "Configure…", |_, _, _| {
-            crate::platform::macos::intents::window_switcher();
+        Some(Cow::Borrowed(desc)),
+        super::rows::two_controls(
+            super::rows::text_button("mac-window-switcher-configure", "Configure…", |_, _, _| {
+                intents::window_switcher();
+            }),
+            crate::theme::s_12(),
+            super::rows::switch("mac-window-switcher", enabled, |st| {
+                st.mac_window_switcher = if st.mac_window_switcher.is_enabled() {
+                    WindowSwitcherMode::Off
+                } else {
+                    WindowSwitcherMode::Active
+                };
+            }),
+        ),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn window_switcher_mode(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::settings::WindowSwitcherMode;
+    super::rows::sub_row_with(
+        t!("settings.mac_window_switcher_mode"),
+        Some(Cow::Borrowed("Active shows current-Space foreground windows; Background adds minimized, hidden, and other-Space windows.")),
+        choice(
+            "mac-window-switcher-mode",
+            &[
+                (WindowSwitcherMode::Active, Cow::Borrowed("Active windows only")),
+                (WindowSwitcherMode::All, Cow::Borrowed("Active + background windows")),
+            ],
+            p.s.mac_window_switcher,
+            |st, v| st.mac_window_switcher = v,
+            p.ui,
+        ),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn window_switcher_previews(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    super::rows::sub_row_with(
+        t!("settings.mac_window_previews"),
+        Some(Cow::Borrowed("Capture live thumbnails for windows (uses Screen Recording).")),
+        super::rows::switch("mac-window-previews", p.s.mac_window_previews, |st| {
+            st.mac_window_previews = !st.mac_window_previews;
         }),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn quick_search_enabled(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents;
+    let active = p.s.mac_quick_enabled && p.s.global_search;
+    let desc = if !p.s.global_search {
+        "Search indexed locations over other apps, even with all Marke windows closed. Turning this on also enables Search this Mac."
+    } else if !cfg!(test) && active && !intents::registered() {
+        "Shortcut unavailable. Choose another combination."
+    } else {
+        "Search indexed locations over other apps, even with all Marke windows closed. Use ⌘Q to quit."
+    };
+    card(
+        Icon::Search,
+        t!("settings.mac_quick_enabled"),
+        Some(Cow::Borrowed(desc)),
+        super::rows::switch("mac-quick-enabled-general", active, |s| {
+            if s.mac_quick_enabled && s.global_search {
+                s.mac_quick_enabled = false;
+            } else {
+                s.mac_quick_enabled = true;
+                s.global_search = true;
+            }
+        }),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn quick_search_key(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    super::rows::sub_row_with(
+        t!("settings.mac_quick_key"),
+        Some(Cow::Borrowed("Click Edit, press a shortcut or choose the keys, then click Save.")),
+        super::rows::text_button(
+            "mac-quick-key-general",
+            format!("{}   Edit…", p.s.mac_quick_key),
+            |_, _, _| crate::platform::macos::intents::record(),
+        ),
     )
 }

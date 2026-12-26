@@ -1125,3 +1125,35 @@ fn mac_login_switch_on_general_page(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("mac-login").is_some());
     assert!(cx.debug_bounds("autostart").is_none());
 }
+
+#[cfg(marke_intents)]
+#[gpui::test]
+fn mac_general_switcher_and_quick_search_controls(cx: &mut TestAppContext) {
+    use crate::settings::WindowSwitcherMode;
+    let fs = FakeFs::new();
+    fs.insert_dir("/demo", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, "/demo");
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        let bounds = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    assert_eq!(settings(cx).mac_window_switcher, WindowSwitcherMode::Off);
+    assert!(cx.debug_bounds("mac-window-previews").is_none());
+    click(cx, "mac-window-switcher");
+    assert_eq!(settings(cx).mac_window_switcher, WindowSwitcherMode::Active);
+    assert!(cx.debug_bounds("mac-window-previews").is_some());
+    click(cx, "mac-window-previews");
+    assert!(!settings(cx).mac_window_previews);
+    click(cx, "mac-window-switcher");
+    assert_eq!(settings(cx).mac_window_switcher, WindowSwitcherMode::Off);
+
+    assert!(!settings(cx).global_search);
+    assert!(cx.debug_bounds("mac-quick-key-general").is_some());
+    click(cx, "mac-quick-enabled-general");
+    assert!(settings(cx).mac_quick_enabled && settings(cx).global_search);
+    click(cx, "mac-quick-enabled-general");
+    assert!(!settings(cx).mac_quick_enabled && settings(cx).global_search);
+}

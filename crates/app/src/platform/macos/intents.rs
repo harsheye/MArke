@@ -17,6 +17,9 @@ unsafe extern "C" {
     fn marke_options();
     fn marke_quick_search();
     fn marke_window_switcher();
+    fn marke_configure_switcher(mode: i32, previews: bool);
+    fn marke_switcher_accessible() -> bool;
+    fn marke_switcher_callback(handler: extern "C" fn(i32, bool));
     fn marke_configure_quick(active: bool, key: *const c_char, scope: u8);
     fn marke_record(save: extern "C" fn(*const c_char));
     fn marke_registered() -> bool;
@@ -73,7 +76,14 @@ fn configure(s: &crate::settings::Settings) {
     let scope = u8::from(s.mac_quick_files)
         | (u8::from(s.mac_quick_folders) << 1)
         | (u8::from(s.mac_quick_volumes) << 2);
-    unsafe { marke_configure_quick(s.mac_quick_enabled && s.global_search, key.as_ptr(), scope) };
+    unsafe {
+        marke_configure_quick(s.mac_quick_enabled && s.global_search, key.as_ptr(), scope);
+        marke_configure_switcher(s.mac_window_switcher.as_raw(), s.mac_window_previews);
+    }
+}
+
+pub(crate) fn switcher_accessible() -> bool {
+    !cfg!(test) && unsafe { marke_switcher_accessible() }
 }
 
 pub(crate) fn window_switcher() {
@@ -108,12 +118,39 @@ pub(crate) fn start(cx: &mut App, services: Services) {
     configure(&store.read(cx).settings);
     cx.observe(&store, |store, cx| configure(&store.read(cx).settings))
         .detach();
+    let sw_store = store.clone();
     let (key_tx, key_rx) = flume::unbounded();
     let _ = KEYS.set(key_tx);
     cx.spawn(async move |cx| {
         while let Ok(key) = key_rx.recv_async().await {
             cx.update(|cx| {
                 store.update(cx, |s, cx| s.update(|prefs| prefs.mac_quick_key = key, cx))
+            });
+        }
+    })
+    .detach();
+    static SWITCHER_SAVES: OnceLock<flume::Sender<(i32, bool)>> = OnceLock::new();
+    extern "C" fn save_switcher(mode: i32, previews: bool) {
+        if let Some(tx) = SWITCHER_SAVES.get() {
+            let _ = tx.send((mode, previews));
+        }
+    }
+    let (sw_tx, sw_rx) = flume::unbounded();
+    let _ = SWITCHER_SAVES.set(sw_tx);
+    unsafe { marke_switcher_callback(save_switcher) };
+    cx.spawn(async move |cx| {
+        while let Ok((mode, previews)) = sw_rx.recv_async().await {
+            cx.update(|cx| {
+                sw_store.update(cx, |s, cx| {
+                    s.update(
+                        |prefs| {
+                            prefs.mac_window_switcher =
+                                crate::settings::WindowSwitcherMode::from_raw(mode);
+                            prefs.mac_window_previews = previews;
+                        },
+                        cx,
+                    )
+                })
             });
         }
     })

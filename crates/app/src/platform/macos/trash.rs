@@ -1,7 +1,8 @@
 //! macOS keeps the user's home Trash and a per-user directory on each local volume.
 //! Finder owns Put Back metadata. Never guess an original destination.
 use super::volumes;
-use crate::shell::{RecycledItem, ShellError};
+use crate::shell::{OpOutcome, OpProgress, RecycledItem, ShellError};
+use arke_platform::mac_file_ops::{self as file_ops, Words};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -17,16 +18,58 @@ pub(crate) fn open_in_finder() {
     unsafe { marke_open_trash() }
 }
 
-pub(crate) fn list(found: &mut dyn FnMut(Vec<RecycledItem>) -> bool) -> Result<(), ShellError> {
+fn trash_roots() -> Vec<PathBuf> {
     // SAFETY: reads only the process's effective uid.
     let uid = unsafe { marke_effective_uid() }.to_string();
     let mut roots = vec![crate::paths::home().join(".Trash")];
     for volume in volumes::snapshot().iter() {
-        if !volume.remote && volume.root.starts_with("/Volumes") {
+        if !volume.remote && !volume.readonly && volume.root.starts_with("/Volumes") {
             roots.push(volume.root.join(".Trashes").join(&uid));
         }
     }
-    read_roots(&roots, found).map_err(Into::into)
+    roots
+}
+
+pub(crate) fn list(found: &mut dyn FnMut(Vec<RecycledItem>) -> bool) -> Result<(), ShellError> {
+    read_roots(&trash_roots(), found).map_err(Into::into)
+}
+
+pub(crate) fn purge(items: &[RecycledItem], progress: &OpProgress) -> Result<OpOutcome, ShellError> {
+    purge_in_roots(&trash_roots(), items, progress)
+}
+
+fn is_symlink_trash(root: &Path) -> bool {
+    root.parent()
+        .is_some_and(|p| p.ends_with(".Trashes") && p.is_symlink())
+        || root.is_symlink()
+}
+
+fn purge_in_roots(
+    roots: &[PathBuf],
+    items: &[RecycledItem],
+    progress: &OpProgress,
+) -> Result<OpOutcome, ShellError> {
+    let valid_roots: Vec<&PathBuf> = roots.iter().filter(|r| !is_symlink_trash(r)).collect();
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let path = PathBuf::from(&item.now);
+        let in_trash = path.file_name().is_some()
+            && path
+                .parent()
+                .is_some_and(|parent| valid_roots.iter().any(|root| root.as_path() == parent));
+        if !in_trash {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Item is outside Trash",
+            )
+            .into());
+        }
+        paths.push(path);
+    }
+    let words = Words {
+        into_itself: String::new(),
+    };
+    file_ops::purge_paths(&paths, progress, &words).map_err(ShellError::from)
 }
 
 fn read_roots(
@@ -53,11 +96,7 @@ fn read_roots(
 }
 
 fn read_bin(root: &Path, found: &mut dyn FnMut(Vec<RecycledItem>) -> bool) -> io::Result<bool> {
-    if root
-        .parent()
-        .is_some_and(|p| p.ends_with(".Trashes") && p.is_symlink())
-        || root.is_symlink()
-    {
+    if is_symlink_trash(root) {
         return Err(io::Error::other(
             "Unexpected symbolic link at Trash directory",
         ));
@@ -154,5 +193,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count, 128);
+    }
+
+    #[test]
+    fn mac_trash_purges_only_items_inside_trash_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_trash = tmp.path().join(".Trash");
+        let outside = tmp.path().join("keep.txt");
+        fs::create_dir(&home_trash).unwrap();
+        fs::write(&outside, b"important").unwrap();
+        let trashed_file = home_trash.join("gone.txt");
+        let trashed_dir = home_trash.join("folder");
+        fs::write(&trashed_file, b"bye").unwrap();
+        fs::create_dir(&trashed_dir).unwrap();
+        fs::write(trashed_dir.join("nested.txt"), b"nested").unwrap();
+
+        let items = vec![
+            RecycledItem {
+                now: trashed_file.to_string_lossy().into_owned(),
+                name: "gone.txt".into(),
+                from: PathBuf::new(),
+                deleted: None,
+                size: 3,
+                is_dir: false,
+            },
+            RecycledItem {
+                now: trashed_dir.to_string_lossy().into_owned(),
+                name: "folder".into(),
+                from: PathBuf::new(),
+                deleted: None,
+                size: 0,
+                is_dir: true,
+            },
+        ];
+        let progress = OpProgress::default();
+        assert_eq!(
+            purge_in_roots(std::slice::from_ref(&home_trash), &items, &progress).unwrap(),
+            OpOutcome::Done
+        );
+        assert!(!trashed_file.exists());
+        assert!(!trashed_dir.exists());
+
+        let escape = vec![RecycledItem {
+            now: outside.to_string_lossy().into_owned(),
+            name: "keep.txt".into(),
+            from: PathBuf::new(),
+            deleted: None,
+            size: 9,
+            is_dir: false,
+        }];
+        assert!(purge_in_roots(&[home_trash], &escape, &progress).is_err());
+        assert!(outside.exists());
     }
 }

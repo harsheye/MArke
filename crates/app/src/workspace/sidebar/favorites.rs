@@ -510,7 +510,6 @@ impl Sidebar {
                 t!("recycle.restore_all").to_string().into(),
                 SidebarAction::RestoreAllRecycled,
             ),
-            #[cfg(not(target_os = "macos"))]
             (
                 t!("recycle.empty_bin").to_string().into(),
                 SidebarAction::EmptyRecycleBin,

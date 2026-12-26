@@ -127,6 +127,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", RecycleReload, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-x", RecycleCut, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", RecyclePurge, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("delete", RecyclePurge, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("shift-delete", RecyclePurge, Some(CONTEXT)),
         KeyBinding::new("ctrl-x", RecycleCut, Some(CONTEXT)),
@@ -1060,6 +1064,7 @@ impl RecycleBin {
             return vec![
                 (MenuPick::Origin, "Show in Finder".into()),
                 (MenuPick::Cut, t!("menu.cut").into_owned().into()),
+                (MenuPick::Purge, t!("recycle.purge").into_owned().into()),
             ];
         }
         let mut picks = vec![(MenuPick::Restore, t!("recycle.restore").into_owned().into())];
@@ -1678,7 +1683,16 @@ impl RecycleBin {
         let owner = self.owner;
         let count = items.len();
         // Where each item was deleted from, to tell which of them a failed purge still holds.
-        let origins: Vec<PathBuf> = items.iter().map(|i| i.from.join(&i.name)).collect();
+        let origins: Vec<PathBuf> = items
+            .iter()
+            .map(|i| {
+                if i.from.as_os_str().is_empty() {
+                    PathBuf::from(&i.now)
+                } else {
+                    i.from.join(&i.name)
+                }
+            })
+            .collect();
         let (center_job, progress) = if job == Job::Purge {
             let subject = items.first().map(|item| (item.name.clone(), count));
             let (id, progress) = OpCenter::begin(cx, PURGE_VERB, subject);
@@ -2176,7 +2190,6 @@ impl RecycleBin {
         let status = self.status(cx);
         let idle = Self::busy(cx).is_none();
         let some = idle && !self.selected.is_empty();
-        #[cfg(not(target_os = "macos"))]
         let any = self.whole_bin_offered(cx);
         let bar = div()
             .flex_none()
@@ -2228,6 +2241,32 @@ impl RecycleBin {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cut_chosen(cx))),
                 )
             })
+            .child(
+                command(
+                    "recycle-purge",
+                    Icon::Trash,
+                    t!("recycle.purge"),
+                    some,
+                    true,
+                )
+                .when(some, |d| {
+                    d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge_chosen(cx)))
+                }),
+            )
+            .child(
+                command(
+                    "recycle-empty",
+                    Icon::Trash,
+                    t!("recycle.empty_bin"),
+                    any,
+                    true,
+                )
+                .when(any, |d| {
+                    d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.ask(Job::Purge, this.items.clone(), true, cx);
+                    }))
+                }),
+            )
             .child(
                 command(
                     "trash-finder",
@@ -2912,6 +2951,22 @@ impl RecycleBin {
                         .icon(Icon::Cut)
                         .highlighted(lit(MenuPick::Cut))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cut_chosen(cx))),
+                )
+                .child(
+                    div()
+                        .h(px(1.))
+                        .mx(theme::s_12())
+                        .my(theme::s_4())
+                        .bg(theme::line()),
+                )
+                .child(
+                    MenuRow::new("recycle-menu-purge", t!("recycle.purge").into_owned())
+                        .icon(Icon::Trash)
+                        .danger(true)
+                        .highlighted(lit(MenuPick::Purge))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge_chosen(cx)),
+                        ),
                 )
             })
             .when(!cfg!(target_os = "macos"), |d| {

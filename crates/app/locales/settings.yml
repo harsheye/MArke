@@ -7128,3 +7128,7 @@ settings.mac_viewer:
 
 settings.mac_window_switcher:
   en: Window Switcher
+settings.mac_window_switcher_mode:
+  en: Windows to show
+settings.mac_window_previews:
+  en: Show window previews

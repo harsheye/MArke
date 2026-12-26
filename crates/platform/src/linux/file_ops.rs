@@ -132,6 +132,27 @@ pub fn run(
     run_with(op, progress, bin, words, Rules::USER)
 }
 
+/// Deletes `paths` permanently, reporting progress and cancellation through `progress`.
+pub fn purge_paths(
+    paths: &[PathBuf],
+    progress: &OpProgress,
+    words: &Words,
+) -> Result<OpOutcome, PlatformError> {
+    let mut run = Run::new(progress, words, Rules::USER);
+    progress
+        .work_total
+        .store(paths.len() as u64, Ordering::Relaxed);
+    let mut cancelled = false;
+    for path in paths {
+        if run.cancelled() || run.purge(path).is_err() {
+            cancelled = true;
+            break;
+        }
+        run.item_done();
+    }
+    run.finish(cancelled)
+}
+
 /// [`run`] with `rules` for what it makes.
 pub fn run_with(
     op: &FileOp,

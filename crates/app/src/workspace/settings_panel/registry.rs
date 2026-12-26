@@ -119,6 +119,8 @@ pub(super) const PAGES: [PageDef; 11] = [
 pub(super) enum GroupId {
     GeneralNote,
     GeneralTop,
+    #[cfg(marke_intents)]
+    GeneralQuickSearch,
     Startup,
     Data,
     Colors,
@@ -215,6 +217,12 @@ fn global_search_on(s: &Settings) -> bool {
 pub(super) static GROUPS: &[GroupDef] = &[
     GroupDef::bare(GroupId::GeneralNote, PageId::General),
     GroupDef::boxed(GroupId::GeneralTop, PageId::General, None),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(
+        GroupId::GeneralQuickSearch,
+        PageId::General,
+        Some("settings.mac_quick_search"),
+    ),
     GroupDef::boxed(
         GroupId::Startup,
         PageId::General,
@@ -541,7 +549,49 @@ pub(super) static ROWS: &[Row] = &[
         "settings.mac_window_switcher",
         general::window_switcher,
     )
-    .words(&["alt tab", "alt-tab", "option tab", "option-tab", "previews", "switcher"]),
+    .words(&["alt tab", "alt-tab", "option tab", "option-tab", "previews", "switcher"])
+    .holds(plain!(mac_window_switcher, |s| label_of(
+        &general::window_switcher_mode_options(),
+        &s.mac_window_switcher
+    ))),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralTop, 22),
+        "mac-window-switcher-mode",
+        "settings.mac_window_switcher_mode",
+        general::window_switcher_mode,
+    )
+    .when(|p| p.s.mac_window_switcher.is_enabled())
+    .sub()
+    .words(&["alt tab", "option tab", "foreground", "background", "active", "switcher"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralTop, 24),
+        "mac-window-previews",
+        "settings.mac_window_previews",
+        general::window_switcher_previews,
+    )
+    .when(|p| p.s.mac_window_switcher.is_enabled())
+    .sub()
+    .words(&["alt tab", "option tab", "previews", "screen recording", "switcher"])
+    .holds(on_off!(mac_window_previews)),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 10),
+        "mac-quick-enabled-general",
+        "settings.mac_quick_enabled",
+        general::quick_search_enabled,
+    )
+    .words(&["quick search", "universal search", "search bar", "shortcut", "spotlight", "background"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 20),
+        "mac-quick-key-general",
+        "settings.mac_quick_key",
+        general::quick_search_key,
+    )
+    .sub()
+    .words(&["quick search", "universal search", "search bar", "shortcut"]),
     #[cfg(marke_intents)]
     Row::new(
         (P::General, G::Startup, 10),

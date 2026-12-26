@@ -283,6 +283,38 @@ pub(crate) enum ThemeMode {
     Dark,
 }
 
+/// How Option-Tab window switching filters windows on macOS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WindowSwitcherMode {
+    #[default]
+    Off,
+    Active,
+    All,
+}
+
+impl WindowSwitcherMode {
+    pub(crate) const fn as_raw(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Active => 1,
+            Self::All => 2,
+        }
+    }
+
+    pub(crate) const fn from_raw(value: i32) -> Self {
+        match value {
+            1 => Self::Active,
+            2 => Self::All,
+            _ => Self::Off,
+        }
+    }
+
+    pub(crate) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Accent color for selection, focus and buttons. Stored as a string: `"arke"` (default orange),
 /// `"windows"` (system accent) or `"#rrggbb"`. Anything else falls back to the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1056,6 +1088,8 @@ pub(crate) struct Settings {
     pub(crate) mac_quick_files: bool,
     pub(crate) mac_quick_folders: bool,
     pub(crate) mac_quick_volumes: bool,
+    pub(crate) mac_window_switcher: WindowSwitcherMode,
+    pub(crate) mac_window_previews: bool,
     pub(crate) mac_shared: bool,
     pub(crate) mac_external: bool,
     /// Local drives global search does not index (`D:\`).
@@ -1422,6 +1456,8 @@ impl Default for Settings {
             mac_quick_files: true,
             mac_quick_folders: true,
             mac_quick_volumes: true,
+            mac_window_switcher: WindowSwitcherMode::Off,
+            mac_window_previews: true,
             mac_shared: true,
             mac_external: true,
             search_skipped_drives: Vec::new(),

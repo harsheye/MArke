@@ -30,6 +30,15 @@ impl Shell for SystemShell {
     }
 
     #[cfg(target_os = "macos")]
+    fn recycle_purge(
+        &self,
+        items: &[crate::shell::RecycledItem],
+        progress: &OpProgress,
+    ) -> Result<OpOutcome, ShellError> {
+        macos::trash::purge(items, progress)
+    }
+
+    #[cfg(target_os = "macos")]
     fn choose_app(&self, path: &Path, _: Option<WindowRef>) -> Result<(), ShellError> {
         macos::open::dispatch(path, None, false, true)
     }

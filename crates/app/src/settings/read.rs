@@ -101,6 +101,7 @@ settings! {
         search_history remember_folders remember_commands home_recent_files search_network
         search_network_auto search_network_excluded
         mac_quick_enabled mac_quick_key mac_quick_files mac_quick_folders mac_quick_volumes
+        mac_window_previews
         mac_volume_ids mac_folder_bookmarks mac_user_files mac_sort_migrated mac_shared mac_external mac_search_folders search_skipped_drives search_excluded net_places net_places_removed remote_places
         insecure_http dav_redirects place_names favorite_names favorite_files hidden_places sidebar_collapsed
         sidebar_peek sidebar_follow
@@ -124,7 +125,7 @@ settings! {
     lenient:
         tab_layout tab_strip_place new_tab last_tab density search_default theme dark_shade accent
         tint material copy_path_style start_location sort_by folders default_view nav_scope
-        language drag_default update_channel_choice group_by;
+        language drag_default update_channel_choice group_by mac_window_switcher;
     sections:
         collapsed_sections hidden_sections;
     keys:
