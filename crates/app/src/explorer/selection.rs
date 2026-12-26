@@ -776,7 +776,19 @@ impl Explorer {
         }
     }
 
+    fn locked_row(&self, ix: usize) -> bool {
+        if self.search.mode {
+            self.search_hit(Some(ix)).is_some_and(|h| h.entry.denied)
+        } else {
+            self.view()
+                .is_some_and(|v| v.get(ix).is_some_and(|e| e.denied))
+        }
+    }
+
     pub(super) fn open_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.locked_row(ix) {
+            return;
+        }
         let Some((path, is_dir)) = self.path_at(ix) else {
             return;
         };
@@ -936,6 +948,12 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locked_row(ix) {
+            self.press.name = None;
+            self.press.rename = None;
+            self.press.row = true;
+            return;
+        }
         let list_was_focused = self.list_focus.is_focused(window);
         let on_name = self.press.name.take() == Some(ix);
         let on_location = self.take_location_press(ix);
@@ -955,7 +973,8 @@ impl Explorer {
         // Explorer's slow second click: the item was already the only selection, the list
         // already had focus (the click isn't the one bringing Arke or the list back), and the
         // press is on the name.
-        if on_name
+        if !cfg!(target_os = "macos")
+            && on_name
             && list_was_focused
             && event.click_count == 1
             && !event.first_mouse
@@ -985,11 +1004,24 @@ impl Explorer {
         // Double-click opens. In single-click mode, opening happens on release (`on_row_click`), so
         // don't open again here: the second click would land on whatever is under the cursor in
         // the new folder. Only the even clicks of a quick run are double-clicks.
-        if is_double_click(event.click_count)
-            && !m.control
-            && !m.shift
-            && !crate::prefs::single_click()
-        {
+        #[cfg(target_os = "macos")]
+        let double = {
+            let now = Instant::now();
+            let previous = self.press.mac_click.take();
+            let path = self.path_at(ix).map(|(path, _)| path);
+            let same = previous.as_ref().is_some_and(|(old, time)| {
+                path.as_ref() == Some(old)
+                    && now.duration_since(*time)
+                        <= crate::platform::macos::access::double_click_interval()
+            });
+            if !same && !m.shift && !m.control && !m.platform && !m.alt {
+                self.press.mac_click = path.map(|p| (p, now));
+            }
+            same || (event.click_count == 2 && previous.is_none() && !m.platform)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let double = is_double_click(event.click_count);
+        if double && !m.control && !m.shift && !crate::prefs::single_click() {
             if m.alt {
                 // Alt+double-click: Properties of the selection it is in, as in File Explorer
                 // (#337). Not again if its first click already opened them (#493).
@@ -1189,6 +1221,9 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> bool {
         let m = event.modifiers();
+        if self.locked_row(ix) {
+            return true;
+        }
         let previous = self.press.last_open.take();
         if crate::prefs::single_click()
             && m.alt
@@ -1265,6 +1300,9 @@ impl Explorer {
 
     /// Opens item `ix` in a new tab when it is a folder, or an archive Arke goes into.
     fn open_row_in_tab(&self, ix: usize, activate: bool, cx: &mut Context<Self>) {
+        if self.locked_row(ix) {
+            return;
+        }
         match self.path_at(ix) {
             Some((path, true)) => cx.emit(ExplorerEvent::OpenInNewTab { path, activate }),
             Some((path, false)) => self.open_archives_in(&[path], EnterIn::Tab { activate }),

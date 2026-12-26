@@ -45,6 +45,49 @@ use crate::shell::KnownFolder;
 use crate::text_input::TextInput;
 use crate::theme;
 
+pub(in crate::explorer) fn permissions_badge(entry: &Entry, tile: bool) -> Option<AnyElement> {
+    if !cfg!(target_os = "macos") || entry.mode == 0 {
+        return None;
+    }
+    let label = if entry.denied {
+        format!("Locked {:03o}", entry.mode & 0o7777)
+    } else if tile {
+        format!("{:03o}", entry.mode & 0o7777)
+    } else {
+        entry.attributes_shown().to_string()
+    };
+    Some(
+        div()
+            .flex_none()
+            .rounded(theme::r_4())
+            .px(theme::s_4())
+            .bg(theme::surface())
+            .text_size(theme::scaled_px(10.))
+            .text_color(if entry.denied {
+                theme::text()
+            } else {
+                theme::text_muted()
+            })
+            .when(tile, |d| d.absolute().top(theme::s_4()).right(theme::s_4()))
+            .child(label)
+            .into_any_element(),
+    )
+}
+
+/// Block pointer actions without interfering with scrolling past a locked item.
+pub(in crate::explorer) fn locked_cover(entry: &Entry) -> Option<AnyElement> {
+    entry.denied.then(|| {
+        div()
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .into_any_element()
+    })
+}
+
 /// Empty space after the last row (about three rows) so a long, fully scrolled list still has room
 /// to right-click for the folder menu, click to deselect, or drop files into the folder.
 ///
@@ -245,7 +288,14 @@ impl Explorer {
             .shown_columns()
             .into_iter()
             .map(|col| self.cell_a11y_text(col, entry, hit));
-        let parts: Vec<String> = found.into_iter().chain(cells).collect();
+        let mut parts: Vec<String> = found.into_iter().chain(cells).collect();
+        if cfg!(target_os = "macos") && entry.mode != 0 {
+            parts.push(format!(
+                "{}permissions {}",
+                if entry.denied { "Locked, " } else { "" },
+                entry.attributes_shown()
+            ));
+        }
         crate::a11y::item_label(name, &parts)
     }
 
@@ -426,6 +476,9 @@ impl Explorer {
                         cx.new(|_| preview)
                     },
                 )
+                .when(cfg!(target_os = "macos"), |d| {
+                    d.external_drag_payload(DraggedFiles::finder_payload)
+                })
             })
             // Click without drag: in a multi-selection, select only this item (with Ctrl, take it
             // out).
@@ -518,6 +571,7 @@ impl Explorer {
             .children(super::super::compare::compare_badge(
                 self.compare_mark(&entry.name),
             ))
+            .children(permissions_badge(entry, false))
             .children(decor.state_badge(ix))
     }
 
@@ -613,6 +667,8 @@ impl Explorer {
                     .when(columns, |d| d.children(Self::column_row_tail(entry)))
                     .when(cells, |d| d.children(self.detail_cells(entry)))
                     .children(ime_anchor)
+                    .when(entry.denied, |row| row.opacity(0.55))
+                    .children(locked_cover(entry))
                     .into_any_element()
             })
             .collect();
@@ -1066,6 +1122,9 @@ impl Explorer {
                             // Last: GPUI paints in order, so they cover the thumbnail (#746).
                             .children(check)
                             .children(corner)
+                            .children(permissions_badge(entry, true))
+                            .when(entry.denied, |row| row.opacity(0.55))
+                            .children(locked_cover(entry))
                             .children(ime_anchor)
                             .into_any_element()
                     })
@@ -1224,6 +1283,14 @@ impl Explorer {
             .size(theme::icon_empty())
             .text_color(theme::text_subtle())
             .into_any_element();
+        if arke_core::index_query::Query::parse(&self.query, Default::default()).invalid_regex() {
+            return Self::empty_state_with(
+                icon,
+                "Invalid filename expression".into(),
+                Some("Check the regex pattern or shorten it. Use quotes around spaces.".into()),
+                None,
+            );
+        }
         let widen = if self.query.trim().is_empty() {
             None
         } else {
@@ -1635,10 +1702,16 @@ impl Explorer {
                                     .child(SharedString::from(line))
                             }))
                             // At the end of the column, where Details has it.
+                            .children(permissions_badge(entry, false))
                             .children(decor.state_badge(ix).map(gpui::Styled::ml_auto)),
                     ),
             )
             .child(Self::location_cell(ix, &hit.rel, location, cx))
+            .child(super::super::details::text_cell(
+                Col::Type,
+                crate::prefs::width(Col::Type),
+                arke_core::format::type_label(entry),
+            ))
             .child(
                 date_cell(
                     self.date_text(entry.modified, true),
@@ -1650,6 +1723,8 @@ impl Explorer {
                 }),
             )
             .child(size_cell(entry, self.hit_size(hit), crate::prefs::size_width()))
+            .when(entry.denied, |row| row.opacity(0.55))
+            .children(locked_cover(entry))
             .into_any_element()
     }
 

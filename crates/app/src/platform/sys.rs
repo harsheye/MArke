@@ -434,3 +434,16 @@ pub(crate) use super::port::sys::{
 pub(crate) use super::windows::dragimage::{
     has_thumbnail_handler, registered_default_icon, registered_type_name,
 };
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn set_file_times(
+    path: &std::path::Path,
+    when: std::time::SystemTime,
+) -> std::io::Result<()> {
+    use std::os::macos::fs::FileTimesExt;
+    let times = std::fs::FileTimes::new()
+        .set_accessed(when)
+        .set_modified(when)
+        .set_created(when);
+    std::fs::File::open(path)?.set_times(times)
+}

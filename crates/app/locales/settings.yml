@@ -7102,3 +7102,29 @@ settings.reset_undo:
   it: Annulla
   pl: Cofnij
   uk: Скасувати
+
+settings.mac_shared:
+  en: Shared and Public folders
+settings.mac_external:
+  en: Mounted volumes
+settings.mac_disk_access:
+  en: Full Disk Access
+settings.mac_quick_search:
+  en: Quick Search
+settings.mac_quick_enabled:
+  en: Enable Quick Search
+settings.mac_quick_key:
+  en: Keyboard shortcut
+settings.mac_quick_files:
+  en: Include files
+settings.mac_quick_folders:
+  en: Include folders
+settings.mac_quick_volumes:
+  en: Include mounted volumes
+settings.mac_login:
+  en: Start Marke at login
+settings.mac_viewer:
+  en: Reveal files from other apps in Marke
+
+settings.mac_window_switcher:
+  en: Window Switcher

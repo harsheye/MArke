@@ -56,7 +56,7 @@ pub(crate) fn open(
             // Like the main window: the title bar is drawn by us.
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
-                appears_transparent: true,
+                appears_transparent: !cfg!(target_os = "macos"),
                 ..Default::default()
             }),
             window_decorations: Some(crate::chrome::DECORATIONS),

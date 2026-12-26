@@ -119,9 +119,15 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", RecycleClose, Some(CONTEXT)),
         KeyBinding::new("ctrl-a", RecycleSelectAll, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("delete", RecyclePurge, Some(CONTEXT)),
         // As in a folder (#844): Shift+Delete deletes permanently, which Delete already does
         // here, with the same confirmation.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-r", RecycleReload, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-x", RecycleCut, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("shift-delete", RecyclePurge, Some(CONTEXT)),
         KeyBinding::new("ctrl-x", RecycleCut, Some(CONTEXT)),
         KeyBinding::new("f5", RecycleReload, Some(CONTEXT)),
@@ -837,6 +843,13 @@ impl RecycleBin {
                 }
             }
             Err(why) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.complete = false;
+                    if let Some(items) = pending {
+                        self.relist(|all| *all = items, cx);
+                    }
+                }
                 self.queued_ask = None;
                 // No reply (the thread died) is an error without text.
                 let why: SharedString = if why.is_empty() {
@@ -1043,6 +1056,12 @@ impl RecycleBin {
 
     /// The menu's rows, top to bottom (`menu_panel` draws them).
     fn menu_picks(&self) -> Vec<(MenuPick, SharedString)> {
+        if cfg!(target_os = "macos") {
+            return vec![
+                (MenuPick::Origin, "Show in Finder".into()),
+                (MenuPick::Cut, t!("menu.cut").into_owned().into()),
+            ];
+        }
         let mut picks = vec![(MenuPick::Restore, t!("recycle.restore").into_owned().into())];
         if self.selected.len() == 1 {
             picks.push((
@@ -1623,6 +1642,11 @@ impl RecycleBin {
     fn open_origin(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         if let Some(item) = self.chosen().into_iter().next() {
+            #[cfg(target_os = "macos")]
+            if let Err(error) = crate::platform::macos::open(Path::new(&item.now), true) {
+                self.failure = Some(error.to_string().into());
+            }
+            #[cfg(not(target_os = "macos"))]
             cx.emit(RecycleEvent::OpenFolder(item.from));
         }
         cx.notify();
@@ -1824,7 +1848,7 @@ impl RecycleBin {
         self.sync_menu_keys(window, cx);
         self.sync_ask_keys(window, cx);
         self.sync_failure_keys(window, cx);
-        let wide = window.viewport_size().width >= from_column_from();
+        let wide = !cfg!(target_os = "macos") && window.viewport_size().width >= from_column_from();
         if self.view == ViewMode::Icons {
             self.lay_out_grid(window);
         }
@@ -2152,8 +2176,9 @@ impl RecycleBin {
         let status = self.status(cx);
         let idle = Self::busy(cx).is_none();
         let some = idle && !self.selected.is_empty();
+        #[cfg(not(target_os = "macos"))]
         let any = self.whole_bin_offered(cx);
-        div()
+        let bar = div()
             .flex_none()
             .h(theme::h_ctx())
             .px(theme::s_12())
@@ -2177,7 +2202,54 @@ impl RecycleBin {
                     .truncate()
                     .text_color(theme::text_muted())
                     .child(status),
+            );
+        #[cfg(target_os = "macos")]
+        let bar = bar
+            .child(
+                command("trash-refresh", Icon::Refresh, "Refresh", idle, false).when(idle, |d| {
+                    d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx)))
+                }),
             )
+            .when(self.loaded && !self.complete, |bar| {
+                bar.child(
+                    command(
+                        "trash-access",
+                        Icon::Settings,
+                        "Full Disk Access…",
+                        true,
+                        false,
+                    )
+                    .on_click(|_, _, _| crate::platform::macos::access::open_settings()),
+                )
+            })
+            .when(some, |bar| {
+                bar.child(
+                    command("trash-cut", Icon::Cut, t!("menu.cut"), true, false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cut_chosen(cx))),
+                )
+            })
+            .child(
+                command(
+                    "trash-finder",
+                    Icon::Open,
+                    if some {
+                        "Show in Finder"
+                    } else {
+                        "Open Trash in Finder"
+                    },
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if some {
+                        this.open_origin(cx);
+                    } else {
+                        crate::platform::macos::trash::open_in_finder();
+                    }
+                })),
+            );
+        #[cfg(not(target_os = "macos"))]
+        let bar = bar
             .child(
                 command(
                     "recycle-restore",
@@ -2245,8 +2317,8 @@ impl RecycleBin {
                     .h(theme::s_16())
                     .mx(theme::s_4())
                     .bg(theme::line()),
-            )
-            .child(self.render_views(cx))
+            );
+        bar.child(self.render_views(cx))
     }
 
     /// The views the bin has (#1042), as a folder's view switcher draws them at the end of its
@@ -2303,7 +2375,11 @@ impl RecycleBin {
                 ))
             })
             .child(self.header_cell(
-                t!("recycle.col_deleted"),
+                if cfg!(target_os = "macos") {
+                    t!("col.modified")
+                } else {
+                    t!("recycle.col_deleted")
+                },
                 Column::Deleted,
                 Some(crate::prefs::modified_width()),
                 cx,
@@ -2824,41 +2900,63 @@ impl RecycleBin {
             .ui_font()
             .text_size(theme::fs_14())
             .text_color(theme::text())
-            .child(
-                MenuRow::new("recycle-menu-restore", t!("recycle.restore").into_owned())
-                    .icon(Icon::Restore)
-                    .when_some(text(MenuPick::Restore), |row, label| {
-                        row.label_element(label)
-                    })
-                    .highlighted(lit(MenuPick::Restore))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_chosen(cx))),
-            )
-            .when(one, |d| {
+            .when(cfg!(target_os = "macos"), |d| {
                 d.child(
-                    MenuRow::new("recycle-menu-origin", t!("recycle.open_from").into_owned())
+                    MenuRow::new("trash-show", "Show in Finder".to_owned())
                         .icon(Icon::Open)
-                        .when_some(text(MenuPick::Origin), |row, label| {
-                            row.label_element(label)
-                        })
                         .highlighted(lit(MenuPick::Origin))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_origin(cx))),
                 )
+                .child(
+                    MenuRow::new("trash-cut-menu", t!("menu.cut").into_owned())
+                        .icon(Icon::Cut)
+                        .highlighted(lit(MenuPick::Cut))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cut_chosen(cx))),
+                )
             })
-            .child(
-                div()
-                    .h(px(1.))
-                    .mx(theme::s_12())
-                    .my(theme::s_4())
-                    .bg(theme::line()),
-            )
-            .child(
-                MenuRow::new("recycle-menu-purge", t!("recycle.purge").into_owned())
-                    .icon(Icon::Trash)
-                    .danger(true)
-                    .when_some(text(MenuPick::Purge), MenuRow::label_element)
-                    .highlighted(lit(MenuPick::Purge))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge_chosen(cx))),
-            )
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(
+                    MenuRow::new("recycle-menu-restore", t!("recycle.restore").into_owned())
+                        .icon(Icon::Restore)
+                        .when_some(text(MenuPick::Restore), |row, label| {
+                            row.label_element(label)
+                        })
+                        .highlighted(lit(MenuPick::Restore))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.restore_chosen(cx)),
+                        ),
+                )
+                .when(one, |d| {
+                    d.child(
+                        MenuRow::new("recycle-menu-origin", t!("recycle.open_from").into_owned())
+                            .icon(Icon::Open)
+                            .when_some(text(MenuPick::Origin), |row, label| {
+                                row.label_element(label)
+                            })
+                            .highlighted(lit(MenuPick::Origin))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.open_origin(cx)),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .h(px(1.))
+                        .mx(theme::s_12())
+                        .my(theme::s_4())
+                        .bg(theme::line()),
+                )
+                .child(
+                    MenuRow::new("recycle-menu-purge", t!("recycle.purge").into_owned())
+                        .icon(Icon::Trash)
+                        .danger(true)
+                        .when_some(text(MenuPick::Purge), MenuRow::label_element)
+                        .highlighted(lit(MenuPick::Purge))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge_chosen(cx)),
+                        ),
+                )
+            })
             .with_animation(
                 "recycle-menu-appear",
                 crate::motion::menu_enter(),

@@ -20,9 +20,11 @@ use arke_remote::mtp::{Device, NoDevices, Object, Portable};
 use super::VirtualDrop;
 #[cfg(not(target_os = "linux"))]
 use crate::instance::{Asked, Quit, Reply, Request, SendOutcome};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use crate::platform::DriveEvent;
 use crate::platform::DropEffect;
 #[cfg(not(target_os = "linux"))]
-use crate::platform::{DriveEvent, error::PlatformError};
+use crate::platform::error::PlatformError;
 use crate::shell::{ShellError, WindowRef};
 
 // ─── The current user, the whole-computer search service and remote places
@@ -195,6 +197,8 @@ pub(crate) fn refresh_ui_settings() {}
 #[cfg(not(target_os = "linux"))] // Ported: `linux/sys.rs`.
 pub(crate) fn sync_ui_settings(cx: &mut gpui::App) {
     refresh_ui_settings();
+    #[cfg(target_os = "macos")]
+    crate::theme::set_system_fonts(Some(".SystemUIFont"), Some("Menlo"));
     cx.set_reduce_motion(!crate::motion::enabled());
 }
 
@@ -286,7 +290,11 @@ pub(crate) fn clock() -> arke_core::index_query::Clock {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    arke_core::index_query::Clock { now, utc_offset: 0 }
+    #[cfg(target_os = "macos")]
+    let utc_offset = i64::from(chrono::Local::now().offset().local_minus_utc());
+    #[cfg(not(target_os = "macos"))]
+    let utc_offset = 0;
+    arke_core::index_query::Clock { now, utc_offset }
 }
 
 /// Lowers this thread's I/O priority: left as it is here.
@@ -347,19 +355,19 @@ pub(crate) fn network_drive_roots() -> Vec<PathBuf> {
 }
 
 /// Where file systems are mounted: not known here, so no folder gets thumbnails.
-#[cfg(not(target_os = "linux"))] // Ported: `linux/sys.rs`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))] // Ported: `linux/sys.rs`.
 pub(crate) fn mount_points() -> Vec<PathBuf> {
     Vec::new()
 }
 
 /// The mount point `path` is on: not known here, so a drag copies between any two folders.
-#[cfg(not(target_os = "linux"))] // Ported: `linux/sys.rs`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))] // Ported: `linux/sys.rs`.
 pub(crate) fn mount_point_of(_path: &Path) -> Option<PathBuf> {
     None
 }
 
 /// Whether `path` is on the network: not told here, so not.
-#[cfg(not(target_os = "linux"))] // Ported: `linux/sys.rs`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))] // Ported: `linux/sys.rs`.
 pub(crate) fn is_network_path(_path: &Path) -> bool {
     false
 }
@@ -770,10 +778,29 @@ pub(crate) fn raw_command_line() -> String {
         .join(" ")
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use crate::platform::macos::volumes::watch_drives;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mount_points() -> Vec<PathBuf> {
+    crate::platform::macos::volumes::snapshot()
+        .iter()
+        .map(|v| v.root.clone())
+        .collect()
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn mount_point_of(path: &Path) -> Option<PathBuf> {
+    crate::platform::macos::volumes::volume(path).map(|v| v.root)
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn is_network_path(path: &Path) -> bool {
+    crate::platform::macos::volumes::volume(path).is_some_and(|v| v.remote)
+}
+
 // ─── Drives coming and going, the jump list, file types
 
 /// Drives and devices coming and going: not watched here, so the channel is closed at once.
-#[cfg(not(target_os = "linux"))] // Ported: `linux/sys.rs`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))] // Ported: `linux/sys.rs`.
 pub(crate) fn watch_drives() -> flume::Receiver<DriveEvent> {
     flume::unbounded::<DriveEvent>().1
 }

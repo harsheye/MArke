@@ -255,6 +255,7 @@ impl Index {
         // Each column (owned or mapped) resolved to a plain slice once per chunk, not per item.
         let (nodes, mtimes, sizes) = (&*self.nodes, &*self.mtimes, self.sizes());
         let names: &str = &self.names;
+        let mut locations = HashMap::new();
         for k in range {
             let id = match s.within {
                 Some(within) => within[k],
@@ -267,6 +268,18 @@ impl Index {
                 continue;
             };
             if !s.show_hidden && node.flags() & FLAG_HIDDEN != 0 {
+                continue;
+            }
+            if query.location.is_some()
+                && !*locations.entry(node.parent()).or_insert_with(|| {
+                    node.parent() != NO_PARENT && query.accepts_parent(&self.path_of(node.parent()))
+                })
+            {
+                continue;
+            }
+            if !query.folder_context.is_empty()
+                && (node.flags() & FLAG_DIR == 0 || !query.context_matches(&self.path_of(id)))
+            {
                 continue;
             }
             let mtime = mtimes[id as usize];

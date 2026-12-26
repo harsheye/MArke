@@ -4,13 +4,16 @@
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, Context, div, prelude::*};
+use gpui::{AnyElement, Context};
+#[cfg(not(target_os = "macos"))]
+use gpui::{div, prelude::*};
 use rust_i18n::t;
 
 use super::rows::{card, choice, expander};
 use super::{Page, SettingsPanel, backup};
 use crate::assets::Icon;
 use crate::settings::Language;
+#[cfg(not(target_os = "macos"))]
 use crate::theme;
 
 /// The languages, the system's first, then those of `arke_lang` in its order. Language names are
@@ -42,6 +45,7 @@ pub(super) fn language(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEleme
 
 /// A portable copy writes nothing outside its folder: this says why what would is off (#345).
 /// Only drawn in a portable copy (`registry.rs`).
+#[cfg(not(target_os = "macos"))]
 pub(super) fn portable_note(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     div()
         .px(theme::s_4())
@@ -63,5 +67,17 @@ pub(super) fn backup(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElemen
         p.panel.expanded.contains("backup"),
         body,
         cx,
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn window_switcher(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Window,
+        t!("settings.mac_window_switcher"),
+        Some(Cow::Borrowed("Use Option-Tab to switch windows. Choose which windows appear and enable previews.")),
+        super::rows::text_button("mac-window-switcher", "Configure…", |_, _, _| {
+            crate::platform::macos::intents::window_switcher();
+        }),
     )
 }

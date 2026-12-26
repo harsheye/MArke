@@ -189,7 +189,9 @@ impl Workspace {
                 let at = self.tabs.len();
                 self.open_folder_tab(path, at, true, window, cx);
             }
-            SidebarAction::OpenInNewWindow(path) => crate::instance::open_new_window(Some(path)),
+            SidebarAction::OpenInNewWindow(path) => {
+                crate::app_windows::new_window(Some(path), &self.services, cx)
+            }
             SidebarAction::OpenInSplit(path) => {
                 let tab_ix = self.active;
                 let from_pane = self.tabs[tab_ix].active_pane;
@@ -408,6 +410,8 @@ impl Workspace {
     /// whether to force it. After Windows' own eject the drive is either gone (ejected) or still
     /// there (its dialog was cancelled, which it doesn't report): only the first is said.
     fn eject_drive_by(&mut self, drive: PathBuf, windows: bool, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        let original = crate::platform::macos::volumes::identity(&drive);
         self.leave_drive(&drive, cx);
         let shell = Arc::clone(&self.active_view().read(cx).services.shell);
         let offer_windows = shell.ejects_with_windows();
@@ -417,6 +421,13 @@ impl Workspace {
         crate::explorer::spawn_thread("eject", move || {
             // Give tabs time to drop their watchers on this drive.
             std::thread::sleep(std::time::Duration::from_millis(300));
+            #[cfg(target_os = "macos")]
+            if crate::platform::macos::volumes::identity(&target) != original {
+                let _ = tx.send(Err(crate::shell::ShellError::Io(std::io::Error::other(
+                    "The mounted disk changed. Select it again.",
+                ))));
+                return;
+            }
             let result = if windows {
                 shell.eject_with_windows(&target).map(|()| !target.exists())
             } else {
@@ -571,6 +582,10 @@ impl Workspace {
 
 /// Whether `path` is on the drive whose root is `drive` (letters in any case).
 fn on_drive(path: &Path, drive: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if drive.is_absolute() && drive != Path::new("/") && path.starts_with(drive) {
+        return true;
+    }
     arke_core::watches::volume_key(path)
         .is_some_and(|v| arke_core::watches::volume_key(drive) == Some(v))
 }

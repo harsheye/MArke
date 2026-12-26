@@ -38,6 +38,8 @@ mod copying;
 mod details;
 mod dimensions;
 mod dnd;
+#[cfg(all(test, target_os = "macos"))]
+mod mac_operations;
 // The shared drop policy: every place that takes drops asks it (through `dnd.rs`).
 pub(crate) mod drop_policy;
 pub(crate) mod elevate;
@@ -308,6 +310,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-home", CursorFirst, list),
         KeyBinding::new("ctrl-end", CursorLast, list),
         KeyBinding::new("ctrl-a", SelectAll, list),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", SelectAll, list),
         KeyBinding::new("ctrl-space", ToggleCursor, list),
         // Where Ctrl+Space turns the Chinese input method on and off (#944).
         KeyBinding::new("ctrl-alt-space", ToggleCursor, list),
@@ -315,6 +319,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-space", SpacePreview, list),
         KeyBinding::new("escape", Escape, list),
         KeyBinding::new("enter", OpenSelected, list),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-down", OpenSelected, list),
         KeyBinding::new("ctrl-enter", OpenInNewTab, list),
         KeyBinding::new("alt-enter", ShowProperties, list),
         KeyBinding::new("shift-enter", OpenLocation, list),
@@ -342,20 +348,38 @@ pub(crate) fn bind_keys(cx: &mut App) {
         // Down in the filter box moves focus to the list.
         KeyBinding::new("down", SelectNext, filter),
         KeyBinding::new("alt-up", GoUp, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-up", GoUp, root),
         KeyBinding::new("alt-left", GoBack, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-[", GoBack, root),
         KeyBinding::new("alt-right", GoForward, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-]", GoForward, root),
         // The Browser Back / Forward keys, and what gesture software sends for them (#472).
         KeyBinding::new("back", GoBack, root),
         KeyBinding::new("forward", GoForward, root),
         KeyBinding::new("f5", Refresh, root),
         KeyBinding::new("ctrl-r", Refresh, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-r", Refresh, root),
         KeyBinding::new("ctrl-l", FocusPathBar, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-l", FocusPathBar, root),
         KeyBinding::new("alt-d", FocusPathBar, root),
         KeyBinding::new("ctrl-f", FocusFilter, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FocusFilter, root),
         KeyBinding::new("ctrl-shift-f", FocusSearch, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", FocusSearch, root),
         KeyBinding::new("ctrl-k", FocusComputerSearch, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-k", FocusComputerSearch, root),
         KeyBinding::new("alt-s", ToggleSearchMode, root),
         KeyBinding::new("ctrl-h", ToggleHidden, root),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-.", ToggleHidden, root),
         KeyBinding::new("ctrl-shift-c", CopyAsPath, root),
         KeyBinding::new("ctrl-shift-a", AddToShelf, root),
     ]);
@@ -1359,6 +1383,8 @@ struct Press {
     /// it again (a file would launch twice; a folder that did not navigate is not worth a retry).
     /// A folder that did navigate never matches: the folder differs.
     last_open: Option<(PathBuf, Option<PathBuf>)>,
+    #[cfg(target_os = "macos")]
+    mac_click: Option<(PathBuf, Instant)>,
     /// An Alt+click just opened Properties (single-click mode); its double-click must not open a
     /// second window (#493).
     alt_props_opened: bool,

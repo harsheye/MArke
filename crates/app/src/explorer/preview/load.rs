@@ -800,6 +800,12 @@ pub(super) fn load(
                 }),
             })
         }
+        #[cfg(target_os = "macos")]
+        _ if size > 0 && !entry.is_cloud_placeholder() && !off_disk(path) => shell
+            .video_thumbnail(path, IMAGE_SIDE)
+            .ok()
+            .flatten()
+            .map_or(PreviewData::Nothing, picture_data),
         _ => PreviewData::Nothing,
     }
 }

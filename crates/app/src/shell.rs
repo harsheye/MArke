@@ -839,6 +839,7 @@ pub(crate) enum CloudPin {
 /// Known folder kind; picks the sidebar icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KnownFolder {
+    Shared,
     Profile,
     Desktop,
     Downloads,

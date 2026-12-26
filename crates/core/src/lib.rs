@@ -178,3 +178,6 @@ pub use typeahead::TypeAhead;
 pub use wide::wide;
 #[cfg(windows)]
 pub use winfs::check as listing_check;
+
+#[cfg(target_os = "macos")]
+mod mac_sizes;

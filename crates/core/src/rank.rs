@@ -153,7 +153,12 @@ pub fn path_bonus(key: &str, signals: &RankSignals) -> i64 {
     } else {
         0
     };
-    let depth = key.bytes().filter(|&b| b == b'\\').count();
+    let separator = if cfg!(target_os = "macos") {
+        b'/'
+    } else {
+        b'\\'
+    };
+    let depth = key.bytes().filter(|&b| b == separator).count();
     let extra = i64::try_from(depth.saturating_sub(FREE_DEPTH)).unwrap_or(i64::MAX);
     bonus -= extra.min(MAX_DEPTH_PENALTY);
     bonus

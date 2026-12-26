@@ -8,7 +8,9 @@ use gpui::{AnyElement, Context, Entity, Window, div, prelude::*};
 
 use rust_i18n::t;
 
-use super::rows::{card, choice, switch};
+#[cfg(not(target_os = "macos"))]
+use super::rows::switch;
+use super::rows::{card, choice};
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
 use crate::settings::{CopyPathStyle, SettingsStore};
@@ -17,6 +19,7 @@ use crate::theme;
 
 /// "Show More options in the menu itself": the switch that puts the Windows and other programs'
 /// items in the main menu.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn expand_more(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     card(
         Icon::Menu,

@@ -333,10 +333,14 @@ impl Sidebar {
                     paths: Arc::new(present),
                 },
             );
-            header = header.on_drag(dragged, |dragged, grab, _, cx| {
-                let preview = DragPreview::start(dragged, grab, cx);
-                cx.new(|_| preview)
-            });
+            header = header
+                .on_drag(dragged, |dragged, grab, _, cx| {
+                    let preview = DragPreview::start(dragged, grab, cx);
+                    cx.new(|_| preview)
+                })
+                .when(cfg!(target_os = "macos"), |d| {
+                    d.external_drag_payload(DraggedFiles::finder_payload)
+                });
         }
         let mut out = vec![header.into_any_element()];
         if !open {
@@ -509,6 +513,9 @@ impl Sidebar {
         row.on_drag(dragged, |dragged, grab, _, cx| {
             let preview = DragPreview::start(dragged, grab, cx);
             cx.new(|_| preview)
+        })
+        .when(cfg!(target_os = "macos"), |d| {
+            d.external_drag_payload(DraggedFiles::finder_payload)
         })
         .into_any_element()
     }

@@ -78,10 +78,10 @@ const MOVED_IN_MAX: usize = 10;
 /// After lost watch events, minimum time since the last rebuild before rebuilding again (busy
 /// system drives overflow often, and a rebuild takes tens of seconds). Sooner than that, the
 /// rebuild is scheduled for when it's up.
-#[cfg(not(test))]
+#[cfg(not(any(test, target_os = "macos")))]
 const RESCAN_MIN_GAP: Duration = Duration::from_hours(1);
 // Above the index's build time resolution (whole seconds), so "soon after" is really soon.
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 const RESCAN_MIN_GAP: Duration = Duration::from_secs(2);
 /// After a journal gap, how long to wait before rebuilding: when the journal was deleted, the
 /// system drive gets a new one within seconds, and with it the rebuild can read the MFT instead
@@ -336,6 +336,8 @@ struct Shared {
     overlay: Mutex<Overlay>,
     progress: BuildProgress,
     building: AtomicBool,
+    // A rename or metadata edit can change results without changing the item count.
+    revision: std::sync::atomic::AtomicU64,
     stopped: AtomicBool,
     /// Rebuild deferred ([`IndexOptions::can_build`] said no).
     deferred: AtomicBool,
@@ -506,6 +508,7 @@ impl IndexService {
             overlay: Mutex::new(Overlay::default()),
             progress: BuildProgress::default(),
             building: AtomicBool::new(true),
+            revision: std::sync::atomic::AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             cache_file: Mutex::new(None),
@@ -581,6 +584,13 @@ impl IndexService {
                         (shared.on_change)();
                     }
                     Start::Resume(_) => shared.build(Rebuild::Stale),
+                    // macOS FSEvents watches begin at launch. Reconcile the gap while closed.
+                    #[cfg(target_os = "macos")]
+                    Start::NoJournal
+                        if shared.index.read().is_some() && !shared.opts.incremental =>
+                    {
+                        shared.build(Rebuild::Resumed)
+                    }
                     Start::NoJournal if shared.is_stale() => shared.build(shared.stale_reason()),
                     // Cheap to rewalk (only changed folders): catch up on what changed while Arke
                     // was closed, so the index is current again.
@@ -633,6 +643,11 @@ impl IndexService {
         Self { shared }
     }
 
+    /// Changes only after publishing a snapshot or applying a batch of changes.
+    pub fn revision(&self) -> u64 {
+        self.shared.revision.load(Ordering::Acquire)
+    }
+
     /// Current status for display; cheap, fine on the UI thread.
     pub fn status(&self) -> IndexStatus {
         let count = self.shared.index.read().as_ref().map(|i| i.len());
@@ -640,6 +655,13 @@ impl IndexService {
             && !self.shared.merging.load(Ordering::Relaxed))
         .then(|| self.shared.progress.scanned.load(Ordering::Relaxed));
         let live = self.shared.live.load(Ordering::Relaxed) > 0;
+        #[cfg(target_os = "macos")]
+        let live = live
+            || (!self.shared.opts.passive
+                && !self.shared.opts.roots.is_empty()
+                && self.shared.is_current()
+                && (0..self.shared.opts.roots.len())
+                    .all(|i| self.shared.root_failure(i).is_none()));
         IndexStatus {
             count,
             scanning,

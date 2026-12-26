@@ -475,6 +475,30 @@ impl Explorer {
     }
 
     pub(super) fn on_query_changed(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !self.search.mode
+            && self.search.waiting.is_none()
+            && (self.query.contains(' ') || self.query.starts_with("spotlight:"))
+        {
+            let parsed = arke_core::index_query::Query::parse(&self.query, Default::default());
+            if self.query.starts_with("spotlight:")
+                || parsed.location.is_some()
+                || parsed.kind == Some(arke_core::index_query::Kind::Folder)
+            {
+                use crate::global_search::GlobalSearch;
+                let indexed = GlobalSearch::global(cx).is_some_and(|g| g.read(cx).enabled())
+                    && !GlobalSearch::needs_folders(cx);
+                self.set_scope(
+                    if indexed {
+                        scope::Scope::Computer
+                    } else {
+                        scope::Scope::Subfolders
+                    },
+                    cx,
+                );
+                return;
+            }
+        }
         // The first character: the scope chosen with the box empty starts searching (#795).
         if let Some(scope) = self.search.waiting
             && !self.nothing_to_search()

@@ -781,7 +781,7 @@ impl Workspace {
     /// no folder to show, and none on a server or in an archive (the menu offers no new window
     /// for one there), so the new window starts where any new window does.
     pub(super) fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
-        crate::instance::open_new_window(self.new_window_folder(cx));
+        crate::app_windows::new_window(self.new_window_folder(cx), &self.services, cx);
     }
 
     fn new_window_folder(&self, cx: &App) -> Option<PathBuf> {

@@ -46,9 +46,14 @@ pub struct SubSize {
 type SubDir = (PathBuf, Option<SystemTime>);
 
 /// Adds one directory's files to `total` and returns its subfolders. `None` if unreadable.
-fn scan(fs: &dyn Fs, dir: &Path, total: &mut DirSize) -> Option<Vec<SubDir>> {
+fn scan(
+    seen: &mut Option<std::collections::HashSet<u64>>,
+    fs: &dyn Fs,
+    dir: &Path,
+    total: &mut DirSize,
+) -> Option<Vec<SubDir>> {
     let mut dirs = Vec::new();
-    fs.scan_sizes(dir, &mut |item| match item {
+    let mut each = |item| match item {
         SizeItem::File(bytes) => {
             total.bytes += bytes;
             total.files += 1;
@@ -57,13 +62,26 @@ fn scan(fs: &dyn Fs, dir: &Path, total: &mut DirSize) -> Option<Vec<SubDir>> {
         SizeItem::Unreadable => total.partial = true,
         // Links are skipped; the target is counted wherever it lives.
         SizeItem::Link | SizeItem::Skip => {}
-    })
+    };
+    match seen {
+        Some(ids) => fs.scan_display_sizes(dir, ids, &mut each),
+        None => fs.scan_sizes(dir, &mut each),
+    }
     .ok()?;
     Some(dirs)
 }
 
 /// Total size of all files under `path`. `None` if cancelled or `path` itself is unreadable.
 pub fn dir_size(fs: &dyn Fs, path: &Path, cancel: &AtomicBool) -> Option<DirSize> {
+    walk(fs, path, cancel, &mut None)
+}
+
+fn walk(
+    fs: &dyn Fs,
+    path: &Path,
+    cancel: &AtomicBool,
+    seen: &mut Option<std::collections::HashSet<u64>>,
+) -> Option<DirSize> {
     crate::fs::debug_assert_not_ui_thread("dir_size", path);
     let mut total = DirSize::default();
     let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
@@ -72,7 +90,7 @@ pub fn dir_size(fs: &dyn Fs, path: &Path, cancel: &AtomicBool) -> Option<DirSize
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        match scan(fs, &dir, &mut total) {
+        match scan(seen, fs, &dir, &mut total) {
             Some(dirs) => stack.extend(dirs.into_iter().map(|(path, _)| path)),
             None if first => return None,
             None => total.partial = true,
@@ -92,17 +110,46 @@ pub fn dir_size_tree(
     cancel: &AtomicBool,
     found: &mut dyn FnMut(SubSize),
 ) -> Option<DirSize> {
+    tree(fs, path, depth, cancel, found, &mut None)
+}
+
+/// Like dir_size_tree, using allocated bytes on macOS for the browser.
+pub fn display_size_tree(
+    fs: &dyn Fs,
+    path: &Path,
+    depth: usize,
+    cancel: &AtomicBool,
+    found: &mut dyn FnMut(SubSize),
+) -> Option<DirSize> {
+    tree(
+        fs,
+        path,
+        depth,
+        cancel,
+        found,
+        &mut Some(Default::default()),
+    )
+}
+
+fn tree(
+    fs: &dyn Fs,
+    path: &Path,
+    depth: usize,
+    cancel: &AtomicBool,
+    found: &mut dyn FnMut(SubSize),
+    seen: &mut Option<std::collections::HashSet<u64>>,
+) -> Option<DirSize> {
     crate::fs::debug_assert_not_ui_thread("dir_size_tree", path);
     if depth == 0 {
-        return dir_size(fs, path, cancel);
+        return walk(fs, path, cancel, seen);
     }
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let mut total = DirSize::default();
-    let dirs = scan(fs, path, &mut total)?;
+    let dirs = scan(seen, fs, path, &mut total)?;
     for (dir, modified) in dirs {
-        match dir_size_tree(fs, &dir, depth - 1, cancel, found) {
+        match tree(fs, &dir, depth - 1, cancel, found, seen) {
             Some(size) => {
                 total += size;
                 found(SubSize {

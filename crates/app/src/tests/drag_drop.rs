@@ -1633,3 +1633,64 @@ fn the_drop_menu_lists_the_folders_drop_handlers(cx: &mut TestAppContext) {
     assert_eq!(*shell.shell_invoked.lock(), [(200, 3)]);
     assert!(shell.ops().is_empty(), "nothing moved or copied by Arke");
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_phase5_finder_drop_and_export(cx: &mut TestAppContext) {
+    use gpui::{ExternalPaths, FileDropEvent, point, px};
+    let fs = FakeFs::new();
+    fs.insert_dir("/dst", vec![dir("Folder"), file("out.txt", 1)]);
+    fs.insert_dir("/src", vec![file("in.txt", 2)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), "/dst");
+    wait_until(cx, &view, "load", loaded("/dst"));
+    cx.run_until_parked();
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let start = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+    let left = gpui::MouseButton::Left;
+    cx.simulate_keystrokes("down shift-down");
+    cx.accept_external_file_drags();
+    cx.simulate_mouse_down(start, left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(
+        start + point(px(32.), px(1.)),
+        Some(left),
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.external_drag_files().is_empty());
+    cx.simulate_mouse_move(
+        point(px(-12.), start.y),
+        Some(left),
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        cx.external_drag_files(),
+        [
+            (PathBuf::from("/dst/Folder"), true),
+            (PathBuf::from("/dst/out.txt"), false)
+        ]
+    );
+    cx.simulate_event(FileDropEvent::Ended);
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| cx.has_active_drag()));
+    assert!(shell.ops().is_empty());
+    let at = point(bounds.left() + px(200.), bounds.top() + row * 6.);
+    let path = PathBuf::from("/src/in.txt");
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths: ExternalPaths(vec![path.clone()].into()),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position: at });
+    cx.run_until_parked();
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    cx.run_until_parked();
+    wait_shell("Finder copy", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Copy {
+            sources: vec![path],
+            dest: "/dst".into()
+        }]
+    );
+}

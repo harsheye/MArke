@@ -4,7 +4,9 @@
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable as _, Window, div, prelude::*};
+#[cfg(not(target_os = "macos"))]
+use gpui::Focusable as _;
+use gpui::{AnyElement, ClickEvent, Context, Entity, Window, div, prelude::*};
 use rust_i18n::t;
 
 use super::rows::{card, icon_col, set, sub_row_with, switch, text_button};
@@ -41,6 +43,7 @@ pub(super) fn settings_file(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> An
     )
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn update(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     super::super::update_page::update_card(
         p.s,
@@ -53,6 +56,7 @@ pub(super) fn update(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElemen
 
 /// The download route, a row of the "Network and file locations" group (it was inside the update
 /// card). Hidden while a package manager owns the exe, as the rest of the update card is.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn update_route(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let page = p.panel;
     let focused = page.route_input.focus_handle(cx).is_focused(p.window);
@@ -137,6 +141,7 @@ pub(super) fn report(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElemen
 
 /// "Remove Arke from this PC", only drawn on Windows and in a copy that isn't portable
 /// (`registry.rs`).
+#[cfg(not(target_os = "macos"))]
 pub(super) fn uninstall(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     #[cfg(windows)]
     {
@@ -172,12 +177,16 @@ fn about_header() -> AnyElement {
                     div()
                         .text_size(theme::fs_20())
                         .font_weight(theme::FW_STRONG)
-                        .child("Arke"),
+                        .child(crate::APP_NAME),
                 )
                 .child(
                     div()
                         .text_size(theme::fs_13())
-                        .child(t!(TAGLINE).into_owned()),
+                        .child(if cfg!(target_os = "macos") {
+                            "File manager for macOS".to_owned()
+                        } else {
+                            t!(TAGLINE).into_owned()
+                        }),
                 )
                 .child(
                     div()

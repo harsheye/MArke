@@ -329,6 +329,18 @@ pub fn volume_key(path: &Path) -> Option<String> {
     if crate::archive_path::in_archive(path) {
         return volume_key(crate::archive_path::ArchivePath::from_path(path)?.file());
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(relative) = path.strip_prefix("/Volumes")
+        && let Some(Component::Normal(name)) = relative.components().next()
+    {
+        return Some(format!("/Volumes/{}", name.to_string_lossy()));
+    }
+    // Give the startup disk a key too. An unknown key would make the operation
+    // queue treat moves to external drives as inexpensive same-volume renames.
+    #[cfg(target_os = "macos")]
+    if path.is_absolute() {
+        return Some("/".to_owned());
+    }
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return None;
     };

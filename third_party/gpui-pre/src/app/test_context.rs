@@ -919,6 +919,17 @@ pub struct VisualTestContext {
 }
 
 impl VisualTestContext {
+    /// Arke tests exercise the same viewport exit path as the native AppKit backend.
+    pub fn accept_external_file_drags(&self) {
+        self.cx.test_window(self.window).set_start_external_drag_result(true);
+    }
+
+    /// Files actually offered by this window to the platform drag session.
+    pub fn external_drag_files(&self) -> Vec<(std::path::PathBuf, bool)> {
+        self.cx.test_window(self.window).external_drag_files()
+    }
+
+
     /// Provides a `Window` and `App` for the duration of the closure.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx

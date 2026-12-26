@@ -690,7 +690,9 @@ impl Explorer {
                     .flatten();
                 // The folder shown on the right is marked.
                 let told = Told::default();
+                let locked = entry.denied;
                 self.level_row(level, ("row", ix), current, &told)
+                    .relative()
                     .a11y_item(ix, current, false, || self.shown_name_of(entry).to_string())
                     // Its item drags like a list row's (#525).
                     .on_drag(
@@ -700,6 +702,9 @@ impl Explorer {
                             cx.new(|_| preview)
                         },
                     )
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.external_drag_payload(DraggedFiles::finder_payload)
+                    })
                     .when_some(decor.tip(), |d, tip| {
                         d.tooltip(crate::workspace::tooltip(tip))
                     })
@@ -711,7 +716,10 @@ impl Explorer {
                         self.measured.ui_scale,
                     ))
                     .child(div().flex_1().min_w_0().truncate().child(decor.name_text()))
+                    .children(super::view::list::permissions_badge(entry, false))
                     .when(is_dir, |d| d.child(chevron()))
+                    .when(locked, |row| row.opacity(0.55))
+                    .children(super::view::list::locked_cover(entry))
                     .when_some(shortcut, |d, place| {
                         d.drop_target(place.look(Look::Told(Rc::clone(&told))))
                     })
@@ -720,6 +728,7 @@ impl Explorer {
                         accept_drops(d, dest, Role::Column, Look::Told(told), &me)
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if locked { return; }
                         if is_dir {
                             // Sibling folder: go there
                             this.navigate(path.clone(), NavKind::New, cx);

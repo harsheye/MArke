@@ -590,7 +590,9 @@ impl Sidebar {
                             path: open.to_path_buf(),
                             modifiers: e.modifiers(),
                         }),
-                        2 if !leaf && !e.modifiers().control => {
+                        2 if !leaf && !e.modifiers().control
+                            && (!cfg!(target_os = "macos")
+                                || SettingsStore::global(cx).read(cx).settings.sidebar_follow) => {
                             cx.emit(SidebarEvent::ToggleFolder {
                                 path: open.to_path_buf(),
                                 favorite,
@@ -1147,7 +1149,7 @@ const fn in_this_pc(kind: PlaceKind, mapped: bool) -> bool {
         PlaceKind::Drive { remote: true, .. } => mapped,
         _ => matches!(
             kind,
-            PlaceKind::Folder(KnownFolder::Profile)
+            PlaceKind::Folder(KnownFolder::Profile | KnownFolder::Shared)
                 | PlaceKind::Cloud
                 | PlaceKind::Drive { remote: false, .. }
                 | PlaceKind::Wsl
@@ -1492,6 +1494,7 @@ impl Workspace {
         let shell = Arc::clone(&self.services.shell);
         let hiding = Hiding::of(&SettingsStore::global(cx).read(cx).settings);
         let (tx, rx) = flume::unbounded::<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)>();
+        let stopped = Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
             .name("tree-follow".into())
             .spawn(move || {
@@ -1515,7 +1518,11 @@ impl Workspace {
             while let Ok((dir, dirs, leaves)) = rx.recv_async().await {
                 if this
                     .update(cx, |this, cx| {
-                        this.tree_listed(dir, dirs, leaves, hiding, cx);
+                        if !stopped.load(Ordering::Relaxed)
+                            && SettingsStore::global(cx).read(cx).settings.sidebar_follow
+                        {
+                            this.tree_listed(dir, dirs, leaves, hiding, cx);
+                        }
                     })
                     .is_err()
                 {
@@ -1524,6 +1531,11 @@ impl Workspace {
             }
             // Every folder on the way is listed: the current folder's row is drawn now.
             let _ = this.update(cx, |this, cx| {
+                if stopped.load(Ordering::Relaxed)
+                    || !SettingsStore::global(cx).read(cx).settings.sidebar_follow
+                {
+                    return;
+                }
                 this.sidebar.read(cx).reveal.set(true);
                 cx.notify();
             });
@@ -1614,6 +1626,13 @@ impl Sidebar {
         places: &[Place],
         cx: &mut Context<Self>,
     ) {
+        if !SettingsStore::global(cx).read(cx).settings.sidebar_follow {
+            if let Some(cancel) = &self.follow_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.reveal.set(false);
+            return;
+        }
         let Some(here) = current else {
             return;
         };

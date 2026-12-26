@@ -587,6 +587,34 @@ impl MediaKey {
                 ..key
             });
         }
+        #[cfg(target_os = "macos")]
+        if let Some(px) = thumbnail_px
+            && matches!(
+                entry.extension(),
+                "pages"
+                    | "numbers"
+                    | "key"
+                    | "rtf"
+                    | "rtfd"
+                    | "usdz"
+                    | "icns"
+                    | "avif"
+                    | "heic"
+                    | "heif"
+                    | "webp"
+            )
+            && !entry.is_cloud_placeholder()
+            && !arke_core::site::off_disk(&path)
+            && !has_no_preview(&path, entry)
+        {
+            return Some(Self {
+                path,
+                modified: entry.modified,
+                size: entry.size,
+                kind: MediaKind::Video,
+                px,
+            });
+        }
         // A design file's own thumbnail (#365), until it turns out to have none: then its type's
         // icon, below. Without thumbnails (Details) that icon at once.
         if let Some(px) = thumbnail_px
@@ -1533,46 +1561,54 @@ impl MediaStore {
                     .map_or_else(String::new, str::to_ascii_lowercase);
                 let design = design_file(&ext);
                 let raw = arke_core::raw::is_raw_extension(&ext);
-                let thumb = thumb_cache().load(&key.thumb_key(), || match design {
-                    // Only the part that holds the picture is read, however big the file is.
-                    Some(design) => arke_core::thumbs::design_thumbnail(
-                        fs.as_ref(),
-                        &key.path,
-                        design,
-                        key.px.max(1),
-                    ),
-                    // A camera raw file: the preview it carries (#333), the same way.
-                    None if raw => {
-                        arke_core::thumbs::raw_thumbnail(fs.as_ref(), &key.path, key.px.max(1))
+                let thumb = thumb_cache().load(&key.thumb_key(), || {
+                    #[cfg(target_os = "macos")]
+                    if let Some(image) =
+                        crate::platform::macos::quicklook::thumbnail(&key.path, key.px)
+                    {
+                        return Some(image);
                     }
-                    // An SVG is drawn as vectors at the size asked for, in this same thread.
-                    None if is_svg_extension(&ext) => {
-                        let bytes = fs.read(&key.path, MAX_THUMBNAIL_SOURCE).ok()?;
-                        let thumb = render_svg_thumbnail(&svg_renderer, &bytes, key.px.max(1));
-                        if thumb.is_none() {
-                            // Not one the renderer can draw: asked of Windows from now on.
-                            remember(&mut ASK_WINDOWS.lock(), key);
-                        }
-                        thumb
-                    }
-                    // A picture: a big JPEG's EXIF preview when it is big enough, read alone;
-                    // otherwise the whole file. Reads of a spinning disk take turns.
-                    None => {
-                        let turn = turns.turn(&key.path);
-                        let thumb = picture_thumbnail(
+                    match design {
+                        // Only the part that holds the picture is read, however big the file is.
+                        Some(design) => arke_core::thumbs::design_thumbnail(
                             fs.as_ref(),
                             &key.path,
+                            design,
                             key.px.max(1),
-                            turn.as_deref(),
-                        )
-                        .ok()?
-                        .ok();
-                        if thumb.is_none() {
-                            // Too big to decode here (#824), or a kind of file the decoder doesn't
-                            // know (#751): asked of Windows from now on.
-                            remember(&mut ASK_WINDOWS.lock(), key);
+                        ),
+                        // A camera raw file: the preview it carries (#333), the same way.
+                        None if raw => {
+                            arke_core::thumbs::raw_thumbnail(fs.as_ref(), &key.path, key.px.max(1))
                         }
-                        thumb
+                        // An SVG is drawn as vectors at the size asked for, in this same thread.
+                        None if is_svg_extension(&ext) => {
+                            let bytes = fs.read(&key.path, MAX_THUMBNAIL_SOURCE).ok()?;
+                            let thumb = render_svg_thumbnail(&svg_renderer, &bytes, key.px.max(1));
+                            if thumb.is_none() {
+                                // Not one the renderer can draw: asked of Windows from now on.
+                                remember(&mut ASK_WINDOWS.lock(), key);
+                            }
+                            thumb
+                        }
+                        // A picture: a big JPEG's EXIF preview when it is big enough, read alone;
+                        // otherwise the whole file. Reads of a spinning disk take turns.
+                        None => {
+                            let turn = turns.turn(&key.path);
+                            let thumb = picture_thumbnail(
+                                fs.as_ref(),
+                                &key.path,
+                                key.px.max(1),
+                                turn.as_deref(),
+                            )
+                            .ok()?
+                            .ok();
+                            if thumb.is_none() {
+                                // Too big to decode here (#824), or a kind of file the decoder doesn't
+                                // know (#751): asked of Windows from now on.
+                                remember(&mut ASK_WINDOWS.lock(), key);
+                            }
+                            thumb
+                        }
                     }
                 });
                 if (design.is_some() || raw) && thumb.is_none() {
@@ -2995,6 +3031,28 @@ mod shell_fallback_tests {
     fn route(name: &str, size: u64, attributes: u32, thumbnails: bool) -> Option<MediaKind> {
         let entry = Entry::new(name, EntryKind::File, size, None, attributes);
         MediaKey::for_entry(Path::new(r"C:\pics"), &entry, thumbnails).map(|key| key.kind)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_phase5_thumbnail_preferences() {
+        for name in [
+            "Preview.pages",
+            "preview.heic",
+            "preview.pdf",
+            "preview.png",
+            "preview.mov",
+        ] {
+            let key = |enabled| {
+                MediaKey::for_entry(
+                    Path::new("/tmp"),
+                    &Entry::new(name, EntryKind::File, 1000, None, 0),
+                    enabled,
+                )
+            };
+            assert!(key(true).is_some_and(|k| k.kind.is_picture()), "{name}");
+            assert!(!key(false).is_some_and(|k| k.kind.is_picture()), "{name}");
+        }
     }
 
     #[test]

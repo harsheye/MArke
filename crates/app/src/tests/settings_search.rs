@@ -488,3 +488,27 @@ fn the_drag_default_setting_is_found(cx: &mut TestAppContext) {
         "File operations, with the row lit"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_disk_access_settings(cx: &mut TestAppContext) {
+    let (ws, cx) = settings_window(cx);
+    let title = t!("settings.mac_disk_access").into_owned();
+    let found = search(cx, "full disk access");
+    assert_eq!(found.first(), Some(&(5, title.clone())), "{found:?}");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(target(&ws, cx), (5, Some(title)));
+}
+
+#[cfg(marke_intents)]
+#[gpui::test]
+fn mac_window_switcher_settings(cx: &mut TestAppContext) {
+    let (ws, cx) = settings_window(cx);
+    let title = t!("settings.mac_window_switcher").into_owned();
+    let found = search(cx, "alt tab");
+    assert_eq!(found.first(), Some(&(0, title.clone())), "{found:?}");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(target(&ws, cx), (0, Some(title)));
+}

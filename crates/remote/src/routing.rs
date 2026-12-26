@@ -61,6 +61,10 @@ impl RoutingFs {
                     WatchEvent::Changed(paths) => {
                         paths.iter().any(|p| arke_core::path::key(p) == file)
                     }
+                    #[cfg(target_os = "macos")]
+                    WatchEvent::Arrived(paths) => {
+                        paths.iter().any(|p| arke_core::path::key(p) == file)
+                    }
                     WatchEvent::Rescan => true,
                     WatchEvent::Partial => false,
                 };
@@ -142,6 +146,18 @@ impl Fs for RoutingFs {
             return scan_sizes_by_listing(self, dir, each);
         }
         self.local.scan_sizes(dir, each)
+    }
+
+    fn scan_display_sizes(
+        &self,
+        dir: &Path,
+        seen: &mut std::collections::HashSet<u64>,
+        each: &mut dyn FnMut(SizeItem),
+    ) -> io::Result<()> {
+        if off_disk(dir) {
+            return self.scan_sizes(dir, each);
+        }
+        self.local.scan_display_sizes(dir, seen, each)
     }
 
     fn archive_facts(&self, folder: &Path) -> io::Result<FolderFacts> {

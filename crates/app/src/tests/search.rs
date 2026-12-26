@@ -1227,3 +1227,175 @@ fn tab_passes_the_search_panel_by(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(panel_read(cx), on, "Alt+Down goes into the panel");
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_live_results_without_retyping(cx: &mut TestAppContext) {
+    use crate::global_search::{GlobalSearch, Roots};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let before = root.join("invoice-old.pdf");
+    let after = root.join("invoice-new.pdf");
+    std::fs::write(&before, "one").unwrap();
+    let fs = FakeFs::new();
+    fs.insert_dir("/browse", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, shell.clone(), "/browse");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "browser", loaded("/browse"));
+    cx.update(|_, cx| {
+        GlobalSearch::init(
+            Arc::new(arke_core::fs::RealFs),
+            shell,
+            Roots::LocalDrives,
+            None,
+            cx,
+        );
+        GlobalSearch::choose_folders(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    cx.simulate_path_prompt_response(|opts| {
+        assert!(opts.directories && opts.multiple && !opts.files);
+        Some(vec![nested, root.clone(), root.clone()])
+    });
+    cx.run_until_parked();
+    assert_eq!(settings(cx).mac_search_folders, vec![root]);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("invoice ext:pdf");
+    wait_until_ticking(cx, &view, "initial hit", |v| {
+        final_hits(v) == [before.to_string_lossy()]
+    });
+    std::fs::rename(&before, &after).unwrap();
+    wait_until_ticking(cx, &view, "live rename", |v| {
+        final_hits(v) == [after.to_string_lossy()]
+    });
+    std::fs::remove_file(&after).unwrap();
+    wait_until_ticking(cx, &view, "live delete", |v| final_hits(v).is_empty());
+    std::fs::write(&before, "two").unwrap();
+    wait_until_ticking(cx, &view, "live recreate", |v| {
+        final_hits(v) == [before.to_string_lossy()]
+    });
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.mac_search_folders.clear(), cx))
+    });
+    wait_until_ticking(cx, &view, "remove scope", |v| final_hits(v).is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_live_smart_query_and_sort(cx: &mut TestAppContext) {
+    use crate::global_search::{GlobalSearch, Roots};
+    use arke_core::{SearchColumn, index_query::Query};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let clock = crate::platform::sys::clock();
+    let (start, _) = Query::parse("dm:lastweekend", clock).modified.unwrap();
+    for (name, bytes) in [("rprt.pdf", 11), ("Report.PDF", 100), ("report.txt", 20)] {
+        let mut file = std::fs::File::create(root.join(name)).unwrap();
+        std::io::Write::write_all(&mut file, &vec![1; bytes]).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs((start + 43200) as u64))
+            .unwrap();
+    }
+    std::fs::write(root.join("recent.pdf"), "today").unwrap();
+    std::fs::create_dir(root.join("Downloads")).unwrap();
+    std::fs::write(root.join("Downloads/clip.mp4"), "clip").unwrap();
+    std::fs::write(root.join("Downloads/list.txt"), "list").unwrap();
+    std::fs::write(root.join("other.mp4"), "movie").unwrap();
+    for name in [
+        "Valor/build/dist",
+        "Elsewhere/dist",
+        "Valor/src/rusti/valor/build/dist",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("Valor/dist.o"), "object").unwrap();
+    std::fs::write(root.join("Downloads/valor-master.zip"), "archive").unwrap();
+    std::fs::write(root.join("Downloads/valor-extension.zip"), "archive").unwrap();
+    let fs = FakeFs::new();
+    fs.insert_dir("/browse", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, shell.clone(), "/browse");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "browser", loaded("/browse"));
+    cx.update(|_, cx| {
+        GlobalSearch::init(
+            Arc::new(arke_core::fs::RealFs),
+            shell,
+            Roots::LocalDrives,
+            None,
+            cx,
+        );
+        GlobalSearch::choose_folders(cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("downloaded videos");
+    wait_until_ticking(cx, &view, "video in Downloads only", |v| {
+        final_hits(v) == [root.join("Downloads/clip.mp4").to_string_lossy()]
+    });
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("valor dist folder");
+    wait_until_ticking(cx, &view, "nested folder only", |v| {
+        final_hits(v).len() == 2
+            && final_hits(v)[0] == root.join("Valor/build/dist").to_string_lossy()
+    });
+    cx.simulate_keystrokes("cmd-a");
+    for phrase in [
+        "valor dist folder rusti",
+        "valor rusti dist folder",
+        "valor rusti dist",
+        "dist rusti valor folder",
+    ] {
+        cx.simulate_input(phrase);
+        wait_until_ticking(cx, &view, phrase, |v| {
+            final_hits(v)
+                == [root
+                    .join("Valor/src/rusti/valor/build/dist")
+                    .to_string_lossy()]
+        });
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("recent.pdf");
+        wait_until_ticking(cx, &view, "reset query", |v| {
+            final_hits(v) == [root.join("recent.pdf").to_string_lossy()]
+        });
+        cx.simulate_keystrokes("cmd-a");
+    }
+    cx.simulate_input("zip file about valor");
+    wait_until_ticking(cx, &view, "both valor archives", |v| {
+        final_hits(v).len() == 2 && final_hits(v).iter().all(|s| s.ends_with(".zip"))
+    });
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("pdf from last weekend");
+    wait_until_ticking(cx, &view, "weekend PDFs", |v| {
+        final_hits(v).len() == 2
+            && final_hits(v)
+                .iter()
+                .all(|s| s.to_lowercase().ends_with(".pdf"))
+    });
+    view.update(cx, |v, cx| {
+        v.click_search_header(SearchColumn::Size, cx);
+        assert!(final_hits(v)[0].ends_with("Report.PDF"));
+        v.click_search_header(SearchColumn::Size, cx);
+        assert!(final_hits(v)[0].ends_with("rprt.pdf"));
+    });
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input(r"regex:^report\.(txt|pdf)$");
+    wait_until_ticking(cx, &view, "regex", |v| {
+        final_hits(v).iter().any(|s| s.ends_with("report.txt")) && final_hits(v).len() == 2
+    });
+    view.update(cx, |v, cx| {
+        v.click_search_header(SearchColumn::Type, cx);
+        let first = final_hits(v);
+        v.click_search_header(SearchColumn::Type, cx);
+        assert_eq!(first[1], final_hits(v)[0]);
+    });
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("fuzzy:rprt");
+    wait_until_ticking(cx, &view, "explicit fuzzy", |v| final_hits(v).len() == 3);
+}

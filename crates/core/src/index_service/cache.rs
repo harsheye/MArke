@@ -72,6 +72,8 @@ impl Shared {
     pub(super) fn set_index(&self, mut index: Index) {
         index.index_children();
         *self.index.write() = Some(Arc::new(index));
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         (self.on_change)();
     }
 

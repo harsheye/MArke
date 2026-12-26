@@ -544,6 +544,12 @@ impl Explorer {
         }
         self.show_loading = false;
         self.loading_task = None;
+        #[cfg(target_os = "macos")]
+        if !restore && self.current_path() == Some(path.as_path()) && kind == FailKind::Other {
+            // A refresh can fail after access to a shared directory was withdrawn.
+            self.model = None;
+            self.selection.clear();
+        }
         if self.model.is_none() {
             // Nothing to go back to: the list shows an error page and the path bar keeps
             // this location.

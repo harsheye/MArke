@@ -52,6 +52,14 @@ impl Explorer {
     /// Whether `path` is in an archive that can't be changed: says why on the pane then. For what
     /// would otherwise ask or start something first.
     pub(super) fn refused_in_archive(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::volumes::volume(path)
+            .is_some_and(|v| v.root != std::path::Path::new("/") && v.readonly)
+        {
+            self.error = Some("This volume is read-only. Choose a writable folder.".into());
+            cx.notify();
+            return true;
+        }
         let Some(reason) = self.fixed_archive(path) else {
             return false;
         };
@@ -76,7 +84,7 @@ impl Explorer {
             Some(p) => crate::place_names::shown_name(&self.display.place_names, p)
                 .unwrap_or_else(|| tab_title_for(p))
                 .into(),
-            None => "Arke".into(),
+            None => crate::APP_NAME.into(),
         }
     }
 

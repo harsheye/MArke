@@ -763,6 +763,12 @@ pub(crate) fn bind_defaults(cx: &mut App) {
     crate::explorer::bind_keys(cx);
     crate::workspace::bind_keys(cx);
     crate::palette::bind_keys(cx);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([KeyBinding::new(
+        "cmd-q",
+        crate::platform::macos::QuitArke,
+        None,
+    )]);
 }
 
 /// Whether `binding` is one of the default keys of `command`, which new keys replace.

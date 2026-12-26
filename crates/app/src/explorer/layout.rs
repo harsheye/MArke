@@ -199,7 +199,11 @@ fn list_want(input: &FitInput) -> Pixels {
     let rest = if input.search {
         let modified = width(Col::Modified).unwrap_or_else(theme::col_modified);
         let size = width(Col::Size).unwrap_or_else(theme::col_size);
-        gap * 3. + input.location_w + modified + size
+        gap * 4.
+            + input.location_w
+            + width(Col::Type).unwrap_or_else(theme::col_type)
+            + modified
+            + size
     } else {
         Col::ALL
             .iter()
@@ -241,7 +245,11 @@ fn list_min(input: &FitInput) -> Pixels {
     } else if input.search {
         let modified = width(Col::Modified).unwrap_or_else(theme::col_modified);
         let size = width(Col::Size).unwrap_or_else(theme::col_size);
-        fixed += gap * 3. + input.location_w + modified + size;
+        fixed += gap * 4.
+            + input.location_w
+            + width(Col::Type).unwrap_or_else(theme::col_type)
+            + modified
+            + size;
     } else if input.details
         && let Some(size) = width(Col::Size)
     {

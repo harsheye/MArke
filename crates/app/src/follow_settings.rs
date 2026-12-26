@@ -44,7 +44,37 @@ pub(crate) fn follow_drive_removals(cx: &mut App, services: &Services) {
                     cx.update(|cx| remote_shell::phones_changed(remotes, cx));
                 }
                 platform::DriveEvent::Renamed { from, to } => {
-                    cx.update(|cx| workspace::follow_rename_everywhere(&from, &to, cx));
+                    cx.update(|cx| {
+                        #[cfg(target_os = "macos")]
+                        if let Some(id) = crate::platform::macos::volumes::identity(&to) {
+                            settings::SettingsStore::global(cx).update(cx, |store, cx| {
+                                store.update(
+                                    |s| {
+                                        for folder in &mut s.mac_search_folders {
+                                            if s.mac_volume_ids.get(folder) == Some(&id)
+                                                && let Ok(relative) = folder.strip_prefix(&from)
+                                            {
+                                                let next = to.join(relative);
+                                                s.mac_volume_ids.remove(folder);
+                                                s.mac_volume_ids.insert(next.clone(), id.clone());
+                                                if let Some(data) = s.mac_folder_bookmarks.remove(folder) {
+                                                    s.mac_folder_bookmarks.insert(next.clone(), data);
+                                                }
+                                                *folder = next;
+                                            }
+                                        }
+                                        for exclude in &mut s.search_excluded {
+                                            if let Ok(relative) = exclude.strip_prefix(&from) {
+                                                *exclude = to.join(relative);
+                                            }
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        }
+                        workspace::follow_rename_everywhere(&from, &to, cx);
+                    });
                 }
             }
         }
@@ -61,7 +91,12 @@ pub(crate) fn drives_changed(cx: &mut App) {
     #[cfg(windows)]
     media::MediaStore::drives_changed(cx);
     workspace::reload_places_everywhere(cx);
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::volumes::refresh_after_mount(cx);
     if let Some(global) = GlobalSearch::global(cx) {
+        #[cfg(target_os = "macos")]
+        global.update(cx, |g, cx| g.mounts_changed(cx));
+        #[cfg(not(target_os = "macos"))]
         global.read(cx).drives_changed();
     }
 }

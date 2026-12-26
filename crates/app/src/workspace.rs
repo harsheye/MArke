@@ -144,10 +144,18 @@ pub(crate) fn bind_keys(cx: &mut App) {
     let ctx = Some("Workspace");
     cx.bind_keys([
         KeyBinding::new("ctrl-t", OpenPalette, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-t", OpenPalette, ctx),
         KeyBinding::new("ctrl-n", NewWindow, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-n", NewWindow, ctx),
         KeyBinding::new("ctrl-shift-p", OpenCommandPalette, ctx),
         KeyBinding::new("ctrl-w", CloseTab, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-w", CloseTab, ctx),
         KeyBinding::new("ctrl-shift-t", ReopenClosedTab, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-t", ReopenClosedTab, ctx),
         KeyBinding::new("ctrl-f4", CloseTab, ctx),
         KeyBinding::new("ctrl-tab", NextTab, ctx),
         KeyBinding::new("ctrl-pagedown", NextTab, ctx),
@@ -156,6 +164,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", ToggleSyncBrowsing, ctx),
         KeyBinding::new("ctrl-shift-d", CompareFolders, ctx),
         KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-b", ToggleSidebar, ctx),
         KeyBinding::new("f6", sidebar_keys::FocusNextRegion, ctx),
         KeyBinding::new("shift-f6", sidebar_keys::FocusPrevRegion, ctx),
     ]);
@@ -173,13 +183,23 @@ pub(crate) fn bind_keys(cx: &mut App) {
         let page = Some(page);
         cx.bind_keys([
             KeyBinding::new("alt-left", crate::explorer::GoBack, page),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-[", crate::explorer::GoBack, page),
             KeyBinding::new("alt-right", crate::explorer::GoForward, page),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-]", crate::explorer::GoForward, page),
             KeyBinding::new("alt-up", crate::explorer::GoUp, page),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-up", crate::explorer::GoUp, page),
             KeyBinding::new("ctrl-l", crate::explorer::FocusPathBar, page),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-l", crate::explorer::FocusPathBar, page),
             KeyBinding::new("alt-d", crate::explorer::FocusPathBar, page),
             KeyBinding::new("ctrl-f", crate::explorer::FocusFilter, page),
             KeyBinding::new("ctrl-shift-f", crate::explorer::FocusSearch, page),
             KeyBinding::new("ctrl-k", crate::explorer::FocusComputerSearch, page),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-k", crate::explorer::FocusComputerSearch, page),
         ]);
     }
 }

@@ -105,6 +105,7 @@ features = [
 demo-devices = ["arke-remote/test-support"]
 
 [build-dependencies]
+cc = "1"
 embed-resource = "3"
 # Packs the texts for `texts.rs`; the translations are read as `rust_i18n::i18n!` reads them
 flate2.workspace = true
@@ -133,3 +134,12 @@ workspace = true
 # can't see in the source.
 [package.metadata.cargo-shear]
 ignored = ["windows-core"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Allow building with Command Line Tools alone.
+gpui_platform = { workspace = true, features = ["runtime_shaders", "font-kit"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSPathUtilities", "NSArray", "NSString", "NSURL", "NSEnumerator", "NSDictionary", "NSError", "NSValue", "NSNotification", "NSOperation", "block2"] }
+chrono = "0.4"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard", "NSPasteboardItem"] }
+block2 = "0.6.2"

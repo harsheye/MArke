@@ -893,3 +893,68 @@ fn a_folder_still_being_copied_into_is_not_renamed(cx: &mut TestAppContext) {
     });
     wait_until(cx, &view, "renamed", |v| names(v) == ["Trip", "Trip (2)"]);
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_operations_rename_then_trash(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir("/scratch", vec![file("report.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    apply_to_fake_fs(&fs, &shell);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), "/scratch");
+    wait_until(cx, &view, "load", loaded("/scratch"));
+    wait_watcher(&fs, Path::new("/scratch"));
+    cx.simulate_keystrokes("down cmd-enter");
+    assert!(view.update(cx, |v, _| v.renaming.is_some()));
+    cx.simulate_input("draft");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "rename", |v| {
+        names(v) == ["draft.txt"] && v.running.count() == 0
+    });
+    cx.simulate_keystrokes("home cmd-backspace");
+    wait_until(cx, &view, "trash", |v| names(v).is_empty());
+    assert_eq!(
+        shell.ops().last(),
+        Some(&FileOp::Delete {
+            paths: vec![PathBuf::from("/scratch/draft.txt")],
+            recycle: true,
+        })
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_live_open_folder_without_rename(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let mut denied = dir("Locked");
+    denied.denied = true;
+    denied.mode = 0o40000;
+    let parent = "/Users/test";
+    let child = "/Users/test/Projects";
+    fs.insert_dir(parent, vec![denied, dir("Projects").with_mode(0o40755)]);
+    fs.insert_dir(child, vec![]);
+    let (view, cx) = setup(cx, fs, Arc::default(), parent);
+    wait_until(cx, &view, "list", loaded(parent));
+    for mode in ["details", "icons", "list"] {
+        match mode {
+            "icons" => cx.dispatch_action(crate::explorer::ViewIcons),
+            "list" => cx.dispatch_action(crate::explorer::ViewList),
+            _ => cx.dispatch_action(crate::explorer::ViewDetails),
+        }
+        cx.run_until_parked();
+        for name in ["name:Locked", "name:Projects"] {
+            let point = name_at(cx, name);
+            cx.simulate_click(point, gpui::Modifiers::none());
+            cx.simulate_click(point, gpui::Modifiers::none());
+            cx.run_until_parked();
+            if name == "name:Locked" {
+                assert!(view.read_with(cx, |v, _| loaded(parent)(v)));
+            }
+        }
+        wait_until(cx, &view, "double-click folder", loaded(child));
+        past_double_click_time(cx);
+        assert_eq!(renaming(&view, cx), None);
+        cx.simulate_keystrokes("cmd-up");
+        wait_until(cx, &view, "parent", loaded(parent));
+    }
+}

@@ -27,6 +27,11 @@ pub mod http;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod locale;
+// The Unix operation engine is shared. Darwin uses renamex_np, fcopyfile and
+// the app's Foundation Trash implementation instead of the freedesktop bin.
+#[cfg(target_os = "macos")]
+#[path = "linux/file_ops.rs"]
+pub mod mac_file_ops;
 pub mod menu_handler;
 pub mod op_summary;
 pub mod paths;

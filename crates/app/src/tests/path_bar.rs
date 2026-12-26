@@ -523,3 +523,28 @@ fn path_bar_file_path_opens_file_and_selects_it(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_folder_navigation(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let parent = "/Users/test";
+    let child = "/Users/test/My Documents";
+    fs.insert_many(parent, 2);
+    fs.insert_many(child, 4);
+    let (view, cx) = setup(cx, fs, Arc::default(), parent);
+    wait_until(cx, &view, "open parent", loaded(parent));
+    cx.simulate_keystrokes("cmd-l");
+    cx.run_until_parked();
+    assert!(editing_path(cx));
+    cx.simulate_input(child);
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "open path with spaces", loaded(child));
+    view.read_with(cx, |v, _| assert_eq!(names(v).len(), 4));
+    cx.simulate_keystrokes("cmd-up");
+    wait_until(cx, &view, "up", loaded(parent));
+    cx.simulate_keystrokes("cmd-[");
+    wait_until(cx, &view, "back", loaded(child));
+    cx.simulate_keystrokes("cmd-]");
+    wait_until(cx, &view, "forward", loaded(parent));
+}

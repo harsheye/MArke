@@ -767,6 +767,21 @@ impl Explorer {
                 .settings
                 .external_preview,
         );
+        #[cfg(target_os = "macos")]
+        if program.is_none()
+            && !self.quick_look.open
+            && let Some((current, entry)) = self.item_target(true)
+            && !entry.is_cloud_placeholder()
+            && crate::platform::macos::quicklook::preview(
+                &current,
+                self.selected_targets()
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .collect(),
+            )
+        {
+            return;
+        }
         // Servers (SFTP, WebDAV) and archives are Arke's own; another program can't read them.
         let item = (program.is_some() && !self.quick_look.open)
             .then(|| self.item_target(true))

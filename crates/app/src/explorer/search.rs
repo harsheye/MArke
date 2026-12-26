@@ -193,7 +193,13 @@ impl Explorer {
         self.search.relevance = None;
         if let Some(sort) = self.search.sort {
             self.search.relevance = Some(Arc::clone(&results.hits));
-            results.hits = Arc::new(similar::sort_hits(&results.hits, results.similar, sort));
+            results.hits = Arc::new(similar::sort_hits(
+                &results.hits,
+                results.similar,
+                sort,
+                &self.folder_sizes,
+                &results.root,
+            ));
         }
         results
     }
@@ -222,7 +228,13 @@ impl Explorer {
             .unwrap_or_else(|| Arc::clone(&results.hits));
         match self.search.sort {
             Some(sort) => {
-                results.hits = Arc::new(similar::sort_hits(&relevance, results.similar, sort));
+                results.hits = Arc::new(similar::sort_hits(
+                    &relevance,
+                    results.similar,
+                    sort,
+                    &self.folder_sizes,
+                    &results.root,
+                ));
                 self.search.relevance = Some(relevance);
             }
             None => results.hits = relevance,

@@ -888,7 +888,12 @@ fn hand_root_items(
         {
             dirs.push(PathBuf::from(&*entry.name));
         }
-        if !filtered || entry_accepted(&spec.query, entry) {
+        if !filtered
+            || (spec.query.accepts_parent(&spec.root)
+                && entry_accepted(&spec.query, entry)
+                && (spec.query.folder_context.is_empty()
+                    || spec.query.context_matches(&spec.root.join(&*entry.name))))
+        {
             found(SearchHit {
                 rel: Arc::clone(&entry.name),
                 entry: entry.clone(),
@@ -941,7 +946,15 @@ fn from_index(
         if skip_first_level && !rel.contains('\\') {
             return ControlFlow::Continue(());
         }
-        if !filtered || entry_accepted(&spec.query, &entry) {
+        if !filtered
+            || (entry_accepted(&spec.query, &entry)
+                && (spec.query.folder_context.is_empty()
+                    || spec.query.context_matches(&spec.root.join(rel)))
+                && (spec.query.location.is_none()
+                    || spec
+                        .query
+                        .accepts_parent(spec.root.join(rel).parent().unwrap_or(&spec.root))))
+        {
             found(SearchHit {
                 rel: Arc::from(rel),
                 entry,
@@ -1023,7 +1036,13 @@ fn walk_items(
                 pending += 1;
                 let _ = work_tx.send(rel_path.clone());
             }
-            if !filtered || entry_accepted(&spec.query, &entry) {
+            if !filtered
+                || (entry_accepted(&spec.query, &entry)
+                    && (spec.query.folder_context.is_empty()
+                        || spec.query.context_matches(&spec.root.join(&rel_path)))
+                    && (spec.query.location.is_none()
+                        || spec.query.accepts_parent(&spec.root.join(&rel_dir))))
+            {
                 let rel: Arc<str> = Arc::from(rel_path.to_string_lossy().as_ref());
                 found(SearchHit {
                     rel,

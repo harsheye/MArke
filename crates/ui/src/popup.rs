@@ -43,11 +43,11 @@ use gpui::{
 /// past the panel on every side once its offset is counted: what they cut off of its tail darkens
 /// by well under 1%. Only the panel takes the mouse (`os_popup::set_hit_area`), so the larger room
 /// doesn't take clicks from what is under it.
-pub(crate) const SHADOW_X: f32 = 28.;
+pub(crate) const SHADOW_X: f32 = if cfg!(target_os="macos") { 0. } else { 28. };
 /// Room above the panel (the shadows are offset down, so less is needed than below).
-pub(crate) const SHADOW_TOP: f32 = 20.;
+pub(crate) const SHADOW_TOP: f32 = if cfg!(target_os="macos") { 0. } else { 20. };
 /// Room below the panel.
-pub(crate) const SHADOW_BOTTOM: f32 = 36.;
+pub(crate) const SHADOW_BOTTOM: f32 = if cfg!(target_os="macos") { 0. } else { 36. };
 /// A submenu overlaps its parent level by this much, as before.
 const OVERLAP: f32 = 2.;
 /// Space between a control and the dropdown under it.
@@ -533,12 +533,14 @@ impl PopupState {
         if let Some(hwnd) = hwnd_of(window) {
             // Only the panel takes the mouse: a press on the room around it for the shadow
             // reaches what is below, as beside a File Explorer menu (#600).
+            #[cfg(not(target_os = "macos"))]
             let area = ScreenRect {
                 left: panel.left - frame.left,
                 top: panel.top - frame.top,
                 right: panel.right - frame.left,
                 bottom: panel.bottom - frame.top,
             };
+            #[cfg(not(target_os = "macos"))]
             crate::os_popup::set_hit_area(hwnd, area);
             // An opaque X11 popup, whose room around the panel would show black.
             #[cfg(target_os = "linux")]
@@ -737,15 +739,19 @@ pub fn open(
         show: false,
         // Under Wayland these are replaced before it shows (`popup/wayland.rs`), but not its
         // parent: a submenu's is its parent level.
-        kind: WindowKind::AnchoredPopup(PopupOptions {
-            parent: wayland_parent.unwrap_or(owner),
-            anchor_rect,
-            anchor: PopupAnchor::TopLeft,
-            gravity: PopupGravity::BottomRight,
-            constraint_adjustment: PopupConstraintAdjustment::empty(),
-            offset: Point::default(),
-            grab: false,
-        }),
+        kind: if cfg!(target_os = "macos") {
+            WindowKind::PopUp
+        } else {
+            WindowKind::AnchoredPopup(PopupOptions {
+                parent: wayland_parent.unwrap_or(owner),
+                anchor_rect,
+                anchor: PopupAnchor::TopLeft,
+                gravity: PopupGravity::BottomRight,
+                constraint_adjustment: PopupConstraintAdjustment::empty(),
+                offset: Point::default(),
+                grab: false,
+            })
+        },
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -959,6 +965,11 @@ pub fn close_with_window<T: 'static>(
             if window.is_window_active() {
                 return;
             }
+            #[cfg(target_os="macos")]
+            if !cfg!(any(test,feature="test-support")) {
+                close(this,window,cx);
+                return;
+            }
             let taken_by = crate::os_popup::in_front();
             if whose_in_front(window) == InFront::Other {
                 log::info!("menu closes: in front of its window is {taken_by}");
@@ -1140,6 +1151,8 @@ pub fn listener_in<T: 'static, E: ?Sized + 'static>(
 fn hwnd_of(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(handle) => Some(crate::os_popup::number(handle)),
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         RawWindowHandle::Xcb(handle) => isize::try_from(handle.window.get()).ok(),
         RawWindowHandle::Xlib(handle) => isize::try_from(handle.window).ok(),

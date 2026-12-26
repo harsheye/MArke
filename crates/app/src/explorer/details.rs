@@ -170,7 +170,7 @@ impl Explorer {
     /// the search results, none in the views that show names alone.
     pub(super) fn shown_columns(&self) -> Vec<Col> {
         if self.search.mode {
-            vec![Col::Location, Col::Modified, Col::Size]
+            vec![Col::Location, Col::Type, Col::Modified, Col::Size]
         } else if self.view_mode == ViewMode::Details {
             self.detail_columns().collect()
         } else {
@@ -185,6 +185,7 @@ impl Explorer {
         let others: Vec<Pixels> = if self.search.mode {
             vec![
                 crate::prefs::width(Col::Location),
+                crate::prefs::width(Col::Type),
                 crate::prefs::modified_width(),
                 crate::prefs::size_width(),
             ]
@@ -284,6 +285,15 @@ impl Explorer {
                     .w(crate::prefs::width(Col::Location))
                     .flex_none(),
                     Col::Location,
+                    cx,
+                ),
+            )
+            .child(
+                self.resizable(
+                    self.search_header_cell(SearchColumn::Type, t!("col.type").into_owned(), cx)
+                        .w(crate::prefs::width(Col::Type))
+                        .flex_none(),
+                    Col::Type,
                     cx,
                 ),
             )
@@ -757,6 +767,7 @@ impl Explorer {
             widths.push(match col {
                 Col::Name => self.name_lead(None) + self.cell_text_width(col, entry, text_w),
                 Col::Modified => text_w(&self.date_text(entry.modified, true), theme::fs_12()),
+                Col::Type => text_w(&arke_core::format::type_label(entry), theme::fs_12()),
                 Col::Location => text_w(
                     &super::view::cells::hit_location(base.as_deref(), hit),
                     theme::fs_12(),
@@ -1034,7 +1045,7 @@ impl DateTexts {
 }
 
 /// Small muted text in a column `width` wide.
-fn text_cell(col: Col, width: Pixels, text: impl Into<SharedString>) -> AnyElement {
+pub(super) fn text_cell(col: Col, width: Pixels, text: impl Into<SharedString>) -> AnyElement {
     text_div(col, width, text).into_any_element()
 }
 

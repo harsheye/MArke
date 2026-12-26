@@ -112,7 +112,7 @@ impl IndexService {
             names,
             ..Query::parse(input, clock)
         };
-        let narrowable = can_narrow(input);
+        let narrowable = !query.has_filters() && can_narrow(input);
         let within = if narrowable {
             let narrows = self.shared.narrow.lock();
             let fuzzy = narrows
@@ -142,7 +142,7 @@ impl IndexService {
             show_hidden,
             threads,
             within: within.as_deref().map(Vec::as_slice),
-            collect_matched: can_store(input),
+            collect_matched: narrowable && can_store(input),
             cancel: Some(cancel),
         });
         if result.cancelled {

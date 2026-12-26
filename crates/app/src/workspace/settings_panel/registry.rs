@@ -133,6 +133,8 @@ pub(super) enum GroupId {
     Copy,
     Delete,
     SearchTop,
+    #[cfg(marke_intents)]
+    QuickSearch,
     Index,
     Scope,
     Network,
@@ -276,6 +278,9 @@ pub(super) static GROUPS: &[GroupDef] = &[
         Some("settings.group_delete"),
     ),
     GroupDef::boxed(GroupId::SearchTop, PageId::Search, None),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(GroupId::QuickSearch, PageId::Search, Some("settings.mac_quick_search"))
+        .needs(global_search_on),
     GroupDef::boxed(
         GroupId::Index,
         PageId::Search,
@@ -510,6 +515,7 @@ fn command_words(line: &str) -> Cow<'static, str> {
 /// Every row, page by page and group by group, in the order drawn.
 pub(super) static ROWS: &[Row] = &[
     // General.
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::General, G::GeneralNote, 10),
         "portable-general",
@@ -528,6 +534,31 @@ pub(super) static ROWS: &[Row] = &[
         &general::language_options(),
         &s.language
     ))),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralTop, 20),
+        "mac-window-switcher",
+        "settings.mac_window_switcher",
+        general::window_switcher,
+    )
+    .words(&["alt tab", "alt-tab", "option tab", "option-tab", "previews", "switcher"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::Startup, 10),
+        "mac-login",
+        "settings.mac_login",
+        startup::mac_login,
+    )
+    .words(&["start at login", "background", "quick search", "startup", "autostart"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::Startup, 15),
+        "mac-file-viewer",
+        "settings.mac_viewer",
+        startup::mac_viewer,
+    )
+    .words(&["show in folder", "browser", "downloads", "finder", "reveal", "file viewer"]),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::General, G::Startup, 10),
         "autostart",
@@ -536,6 +567,7 @@ pub(super) static ROWS: &[Row] = &[
     )
     .windows()
     .holds(on_off!(autostart)),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::General, G::Startup, 20),
         "tray-icon",
@@ -544,6 +576,7 @@ pub(super) static ROWS: &[Row] = &[
     )
     .words(&["notification area", "system tray"])
     .holds(on_off!(tray_icon)),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::General, G::Startup, 30),
         "keep-running",
@@ -1068,6 +1101,24 @@ pub(super) static ROWS: &[Row] = &[
     )
     .words(&["this pc", "tree"])
     .holds(on_off!(sidebar_follow)),
+    #[cfg(target_os = "macos")]
+    Row::new(
+        (P::SidebarHome, G::Sidebar, 25),
+        "mac-shared",
+        "settings.mac_shared",
+        tabs_sidebar::shared,
+    )
+    .words(&["shared", "public", "users", "permissions"])
+    .holds(on_off!(mac_shared)),
+    #[cfg(target_os = "macos")]
+    Row::new(
+        (P::SidebarHome, G::Sidebar, 30),
+        "mac-external",
+        "settings.mac_external",
+        tabs_sidebar::external,
+    )
+    .words(&["external", "disk", "usb", "volumes", "media"])
+    .holds(on_off!(mac_external)),
     // The sections shown and their order are arranged in the sidebar itself (`layout.rs`,
     // R-10): hidden ones come back from its menus, and "Reset all" keeps them as the user's own.
     Row::new(
@@ -1076,6 +1127,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.recycle_pinned",
         tabs_sidebar::recycle_pinned,
     )
+    .when(|_| !cfg!(target_os = "macos"))
     .words(&["recycle bin", "favorites"])
     .holds(on_off!(recycle_pinned)),
     // Home and what it shows (#1551): one card, the switch for all of it and one for each part. The
@@ -1125,6 +1177,20 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["home", "hide", "history", "privacy"])
     .holds(on_off!(home_recent_files)),
     // File operations.
+    #[cfg(target_os = "macos")]
+    Row::new(
+        (P::FileOps, G::Copy, 5),
+        "mac-disk-access",
+        "settings.mac_disk_access",
+        files::disk_access,
+    )
+    .words(&[
+        "macOS",
+        "privacy",
+        "permissions",
+        "filesystem",
+        "protected folders",
+    ]),
     Row::new(
         (P::FileOps, G::Copy, 10),
         "drag-default",
@@ -1203,6 +1269,55 @@ pub(super) static ROWS: &[Row] = &[
     .sub()
     .words(&["ctrl+f"])
     .holds(plain!(search_default, |s| s.search_default.label())),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::Search, G::QuickSearch, 10),
+        "mac-quick-enabled",
+        "settings.mac_quick_enabled",
+        search_page::mac_quick_enabled,
+    )
+    .words(&["quick search", "shortcut", "spotlight", "background"])
+    .holds(on_off!(mac_quick_enabled)),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::Search, G::QuickSearch, 20),
+        "mac-quick-key",
+        "settings.mac_quick_key",
+        search_page::mac_quick_key,
+    )
+    .sub()
+    .words(&["quick search", "shortcut", "spotlight", "background"])
+    .holds(plain!(mac_quick_key, |s| Cow::Owned(s.mac_quick_key.clone()))),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::Search, G::QuickSearch, 30),
+        "mac-quick-files",
+        "settings.mac_quick_files",
+        search_page::mac_quick_files,
+    )
+    .sub()
+    .words(&["quick search", "shortcut", "spotlight", "background"])
+    .holds(on_off!(mac_quick_files)),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::Search, G::QuickSearch, 40),
+        "mac-quick-folders",
+        "settings.mac_quick_folders",
+        search_page::mac_quick_folders,
+    )
+    .sub()
+    .words(&["quick search", "shortcut", "spotlight", "background"])
+    .holds(on_off!(mac_quick_folders)),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::Search, G::QuickSearch, 50),
+        "mac-quick-volumes",
+        "settings.mac_quick_volumes",
+        search_page::mac_quick_volumes,
+    )
+    .sub()
+    .words(&["quick search", "shortcut", "spotlight", "background"])
+    .holds(on_off!(mac_quick_volumes)),
     Row::new(
         (P::Search, G::Index, 5),
         "index-status",
@@ -1233,7 +1348,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.search_scope",
         search_page::drives,
     )
-    .words(&["exclude", "drives"])
+    .words(&["exclude", "drives", "indexed folders", "add folders"])
     .holds(Holds::UserData),
     Row::new(
         (P::Search, G::Network, 10),
@@ -1241,6 +1356,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.search_network_auto",
         search_page::network_auto,
     )
+    .when(|_| !cfg!(target_os = "macos"))
     .holds(on_off!(search_network_auto)),
     Row::new(
         (P::Search, G::Network, 20),
@@ -1248,6 +1364,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.search_network",
         search_page::network_places,
     )
+    .when(|_| !cfg!(target_os = "macos"))
     .holds(Holds::UserData),
     Row::new(
         (P::Search, G::Ranking, 10),
@@ -1276,6 +1393,7 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["history", "recent", "palette", "privacy"])
     .holds(on_off!(remember_commands)),
     // Context menu and keyboard shortcuts: the user's own lists.
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::ContextMenu, G::Menu, 5),
         "expand-more-options",
@@ -1322,6 +1440,7 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(Holds::UserData),
     // Integration.
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::Integration, G::IntegrationNote, 10),
         "portable-integration",
@@ -1329,6 +1448,7 @@ pub(super) static ROWS: &[Row] = &[
         general::portable_note,
     )
     .when(|_| crate::paths::is_portable()),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::Integration, G::WindowsShell, 10),
         "takeover",
@@ -1338,6 +1458,7 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["file explorer", "default"])
     .windows()
     .holds(on_off!(open_folders_in_arke)),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::Integration, G::WindowsShell, 20),
         "win-e",
@@ -1349,6 +1470,7 @@ pub(super) static ROWS: &[Row] = &[
     // A key and an icon only Windows has.
     .when(|_| cfg!(windows))
     .holds(on_off!(win_e_opens_arke)),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::Integration, G::WindowsShell, 30),
         "start-menu",
@@ -1369,6 +1491,7 @@ pub(super) static ROWS: &[Row] = &[
     .holds(plain!(external_preview, |s| command_words(
         &s.external_preview
     ))),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::Integration, G::Programs, 15),
         "external-preview-switch",
@@ -1395,6 +1518,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.about",
         about::header,
     ),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::About, G::AboutRows, 10),
         "update",
@@ -1428,6 +1552,7 @@ pub(super) static ROWS: &[Row] = &[
         "report.title",
         about::report,
     ),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::About, G::AboutAdvanced, 10),
         "update-route",
@@ -1442,6 +1567,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.settings_file",
         about::settings_file,
     ),
+    #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::About, G::AboutAdvanced, 30),
         "uninstall",
@@ -1627,8 +1753,15 @@ mod tests {
         assert!(!by_key("status-chip").sub);
         assert_eq!(by_key("status-chip").group, by_key("show-checkboxes").group);
         assert!(by_key("whats-new").sub && by_key("whats-new-auto").sub);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(by_key("whats-new").group, by_key("update").group);
+        #[cfg(target_os = "macos")]
+        assert_eq!(by_key("whats-new").group, GroupId::AboutRows);
         for key in ["update-route", "settings-file", "uninstall"] {
+            if cfg!(target_os = "macos") && key != "settings-file" {
+                assert!(find(key).is_none());
+                continue;
+            }
             assert_eq!(by_key(key).group, GroupId::AboutAdvanced, "{key}");
             assert!(!by_key(key).sub, "{key}");
         }
@@ -1761,6 +1894,9 @@ mod tests {
         };
         let keys = |rows: Vec<&'static Row>| rows.iter().map(|r| r.key).collect::<Vec<_>>();
         assert_eq!(keys(changed(&s, None)), ["show-hidden"]);
+        #[cfg(target_os = "macos")]
+        assert!(changed(&s, Some(PageId::Integration)).is_empty());
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             keys(changed(&s, Some(PageId::Integration))),
             ["takeover", "win-e", "start-menu"]
@@ -1799,6 +1935,26 @@ mod tests {
         assert_eq!(s.pane_bar_order, before.pane_bar_order);
         assert_eq!(s.pane_bar_hidden, before.pane_bar_hidden);
         assert_eq!(s.nav_hidden, before.nav_hidden);
+    }
+
+    #[cfg(marke_intents)]
+    #[test]
+    fn quick_search_round_trip_and_reset() {
+        let settings = Settings {
+            mac_quick_enabled: false,
+            mac_quick_key: "⌃⌥J".into(),
+            mac_quick_folders: false,
+            mac_quick_volumes: false,
+            ..Settings::default()
+        };
+        let mut restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let rows = changed(&restored, Some(PageId::Search));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(restored.mac_quick_key, "⌃⌥J");
+        assert!(rows.iter().all(|row| row.group == GroupId::QuickSearch));
+        copy_rows(&rows, &mut restored, &Settings::default());
+        assert!(changed(&restored, Some(PageId::Search)).is_empty());
     }
 
     /// Every value says its words, so "Reset to default" names the default.

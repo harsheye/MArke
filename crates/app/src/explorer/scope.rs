@@ -263,15 +263,21 @@ fn to_results(found: Found, generation: arke_core::service::Gen) -> SearchResult
             } else {
                 EntryKind::File
             };
+            let entry = Entry::new(
+                name.as_str(),
+                kind,
+                hit.size,
+                hit.modified,
+                hit.attributes(),
+            );
+            #[cfg(target_os = "macos")]
+            let entry = match hit.path.symlink_metadata() {
+                Ok(meta) => entry.with_mac_permissions(&hit.path, &meta),
+                Err(_) => entry,
+            };
             Arc::new(SearchHit {
                 rel: Arc::from(hit.path.to_string_lossy().as_ref()),
-                entry: Entry::new(
-                    name.as_str(),
-                    kind,
-                    hit.size,
-                    hit.modified,
-                    hit.attributes(),
-                ),
+                entry,
                 snippet: None,
             })
         })
@@ -298,6 +304,7 @@ pub(super) struct PcQuery {
     serial: u64,
     task: Option<gpui::Task<()>>,
     count: Option<usize>,
+    revision: u64,
     watch: Option<gpui::Subscription>,
 }
 
@@ -307,6 +314,7 @@ impl PcQuery {
             serial: 0,
             task: None,
             count: None,
+            revision: 0,
             watch: None,
         }
     }
@@ -698,6 +706,7 @@ impl Explorer {
         let search = GlobalSearch::global(cx).and_then(|g| {
             let g = g.read(cx);
             self.pc_query.count = g.total_count();
+            self.pc_query.revision = g.revision;
             if query.is_empty() || !g.enabled() {
                 None
             } else {
@@ -713,14 +722,18 @@ impl Explorer {
             cx.notify();
             return;
         };
+        let generation = self.search.service.current_gen();
         self.pc_query.task = Some(cx.spawn(async move |this, cx| {
             let found = search.await;
+            let results = cx
+                .background_executor()
+                .spawn(async move { to_results(found, generation) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.pc_query.serial != serial || this.active_scope() != Scope::Computer {
                     return;
                 }
-                let results =
-                    this.without_gone(to_results(found, this.search.service.current_gen()));
+                let results = this.without_gone(results);
                 let results = this.arrange_results(results);
                 this.show_search_results(results);
                 cx.notify();
@@ -742,7 +755,7 @@ impl Explorer {
                 return;
             }
             let count = global.read(cx).total_count();
-            if count != this.pc_query.count {
+            if count != this.pc_query.count || this.pc_query.revision != global.read(cx).revision {
                 this.run_global(cx);
             }
             cx.notify();
@@ -798,6 +811,10 @@ impl Explorer {
     /// Placeholder for "this PC" when there's nothing to list yet (off, no text, still indexing);
     /// `None` once there are results.
     pub(super) fn computer_placeholder(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        #[cfg(target_os = "macos")]
+        if GlobalSearch::needs_folders(cx) {
+            return Some(Self::computer_off_state(cx));
+        }
         if !Self::computer_enabled(cx) {
             return Some(Self::computer_off_state(cx));
         }
@@ -834,6 +851,10 @@ impl Explorer {
     }
 
     fn computer_off_state(cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(target_os = "macos")]
+        let choose = GlobalSearch::needs_folders(cx);
+        #[cfg(not(target_os = "macos"))]
+        let choose = false;
         div()
             .flex_1()
             .flex()
@@ -851,7 +872,11 @@ impl Explorer {
                 div()
                     .text_size(theme::fs_15())
                     .text_color(theme::text_muted())
-                    .child(t!("scope.computer_off").to_string()),
+                    .child(if choose {
+                        "Choose folders to search".to_owned()
+                    } else {
+                        t!("scope.computer_off").to_string()
+                    }),
             )
             .child(
                 div()
@@ -859,18 +884,32 @@ impl Explorer {
                     .text_center()
                     .text_size(theme::fs_12())
                     .text_color(theme::text_subtle())
-                    .child(t!("search.index_enable_tip").to_string()),
+                    .child(if choose {
+                        "Index names and metadata locally. Change folders in Settings → Search."
+                            .to_owned()
+                    } else {
+                        t!("search.index_enable_tip").to_string()
+                    }),
             )
             .child(Self::own_press(
                 crate::components::Button::new(
                     "scope-enable-index",
-                    t!("scope.enable").into_owned(),
+                    if choose {
+                        "Choose folders…".to_owned()
+                    } else {
+                        t!("scope.enable").into_owned()
+                    },
                 )
                 .variant(crate::components::ButtonVariant::Primary)
                 .size(crate::components::ButtonSize::Regular)
                 .into_div()
                 .mt(theme::s_8())
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    #[cfg(target_os = "macos")]
+                    if choose {
+                        GlobalSearch::choose_folders(cx);
+                        return;
+                    }
                     GlobalSearch::enable(cx);
                     this.run_global(cx);
                 })),

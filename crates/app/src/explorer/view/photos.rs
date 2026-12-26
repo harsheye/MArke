@@ -422,6 +422,9 @@ impl Explorer {
             // Last: GPUI paints in order, so they cover the picture (#746).
             .children(check)
             .children(corner)
+            .children(super::list::permissions_badge(entry, true))
+            .when(entry.denied, |row| row.opacity(0.55))
+            .children(super::list::locked_cover(entry))
             .children(ime_anchor)
     }
 

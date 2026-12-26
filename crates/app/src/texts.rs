@@ -45,8 +45,16 @@ pub(crate) fn unpack(packed: &[u8]) -> String {
 
 /// `packed`'s NUL-separated texts. They are used for as long as Arke runs.
 fn table(packed: &[u8]) -> Vec<&'static str> {
-    let text: &'static str = Box::leak(unpack(packed).into_boxed_str());
+    let text: &'static str = Box::leak(branded(&unpack(packed)).into_owned().into_boxed_str());
     text.split('\0').collect()
+}
+
+fn branded(text: &str) -> Cow<'_, str> {
+    if cfg!(target_os = "macos") && text.contains("Arke") {
+        Cow::Owned(text.replace("Arke", crate::APP_NAME))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// Each key's place in the languages' tables.
@@ -76,12 +84,35 @@ fn linux_places() -> &'static HashMap<usize, usize> {
 /// language has one, otherwise the text itself. `None` for a text the language doesn't have.
 fn shown(texts: &[&'static str], at: usize) -> Option<&'static str> {
     let has = |at: usize| texts.get(at).copied().filter(|text| *text != NONE);
-    if cfg!(target_os = "linux")
+    if cfg!(any(target_os = "linux", target_os = "macos"))
         && let Some(text) = linux_places().get(&at).and_then(|at| has(*at))
     {
         return Some(text);
     }
-    has(at)
+    has(at).map(platform_wording)
+}
+
+/// Mac terminology for English Windows-specific labels. Keep the original format arguments.
+fn platform_wording(text: &str) -> &str {
+    #[cfg(target_os = "macos")]
+    match text {
+        "Include in PC search" => return "Include in Mac search",
+        "Exclude from PC search" => return "Exclude from Mac search",
+        "This PC" => return "This Mac",
+        "Search this PC" => return "Search this Mac",
+        "Searching this PC is off" => return "Search this Mac is off",
+        "Type a name to search this PC" => return "Search selected folders or type spotlight:invoice",
+        "This PC: %{count} items · live" => return "Live · %{count} items at last scan",
+        "This PC: %{count} items · updating" => return "Updating · %{count} items at last scan",
+        "This PC: %{count} items" => return "This Mac · %{count} items at last scan",
+        "Index file names on local drives" => {
+            return "Search names and metadata in the folders you choose.";
+        }
+        "Drives" => return "Locations",
+        r"Type a path, e.g. C:\Windows or %USERPROFILE%" => return "Type a path, e.g. ~/Downloads",
+        _ => {}
+    }
+    text
 }
 
 /// The texts of `locale`; `None` for a language Arke doesn't have.
@@ -150,14 +181,14 @@ mod tests {
             for (key, text) in &texts {
                 let linux = texts.get(&format!("{key}{LINUX_SUFFIX}"));
                 linux_wordings += usize::from(linux.is_some());
-                let expected = if cfg!(target_os = "linux") {
+                let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
                     linux.unwrap_or(text)
                 } else {
                     text
                 };
                 assert_eq!(
                     Packed.translate(&locale, key).as_deref(),
-                    Some(expected.as_str()),
+                    Some(super::platform_wording(&super::branded(expected))),
                     "{locale} {key}"
                 );
             }

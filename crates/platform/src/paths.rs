@@ -28,10 +28,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// The folder name under each root.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub const APP_DIR: &str = "Arke";
 /// The folder name under each root.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const APP_DIR: &str = "arke";
 
 /// The roaming root itself (`%APPDATA%`, `$XDG_CONFIG_HOME`), for what lives outside Arke's
@@ -41,7 +41,11 @@ pub fn roaming_root() -> Option<PathBuf> {
     {
         std::env::var_os("APPDATA").map(PathBuf::from)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(home().join("Library/Application Support"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         xdg_root("XDG_CONFIG_HOME", ".config")
     }
@@ -54,7 +58,11 @@ pub(crate) fn local_root() -> Option<PathBuf> {
     {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(home().join("Library/Logs"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         xdg_root("XDG_STATE_HOME", ".local/state")
     }
@@ -66,7 +74,11 @@ fn cache_root() -> Option<PathBuf> {
     {
         local_root()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(home().join("Library/Caches"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         xdg_root("XDG_CACHE_HOME", ".cache")
     }

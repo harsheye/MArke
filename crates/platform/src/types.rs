@@ -557,7 +557,11 @@ impl Found {
 /// How far apart two readings of a file's modified time may be and still be the same file: a
 /// folder listing and the file itself are read differently, and some file systems keep times in
 /// 2-second steps.
+#[cfg(not(target_os = "macos"))]
 const SEEN_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+// Darwin uses the same stat timestamp on both reads, including sub-second changes.
+#[cfg(target_os = "macos")]
+const SEEN_SLACK: std::time::Duration = std::time::Duration::ZERO;
 
 impl Seen {
     /// Whether `found` is still the file the user saw.

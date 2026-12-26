@@ -5062,7 +5062,7 @@ search.index_ready:
   pl: "Ten komputer: elementy: %{count}"
   uk: "Цей ПК, елементи: %{count}"
 search.syntax:
-  en: "ext:pdf  size:>10mb  dm:today"
+  en: "PDFs from last week  ·  fuzzy:rprt  ·  regex:^invoice  ·  size:>10mb"
   zh-TW: "ext:pdf  size:>10mb  dm:今天"
   zh-CN: "ext:pdf  size:>10mb  dm:今天"
   de: ext:pdf  size:>10mb  dm:today

@@ -94,8 +94,21 @@ impl Shared {
             // Events lost, or the watch broke (a share went away): the index can't be trusted to
             // be current until a walk after watching again.
             self.watch_alive.store(false, Ordering::Release);
+            #[cfg(target_os = "macos")]
+            (self.on_change)();
+        }
+        #[cfg(target_os = "macos")]
+        if let WatchEvent::Changed(paths) = &event
+            && paths.iter().any(|p| self.opts.roots.contains(p))
+        {
+            // The root itself has no index row. Its ACL may nevertheless change
+            // which descendants an already open search is allowed to display.
+            self.revision.fetch_add(1, Ordering::Release);
+            (self.on_change)();
         }
         match event {
+            #[cfg(target_os = "macos")]
+            WatchEvent::Arrived(paths) => self.enqueue(paths.into_iter().map(|p| (p, true))),
             WatchEvent::Changed(paths) => self.enqueue(paths.into_iter().map(|p| (p, false))),
             // Not a reason to walk now: a walk would only watch as much again. What isn't
             // watched catches up at the next walk, which tries to watch it again.
@@ -238,6 +251,14 @@ impl Shared {
             // What the folders walked just now hold (lowercase names), so they aren't listed again.
             let mut listed: HashMap<PathBuf, HashSet<String>> = HashMap::new();
             for (path, moved_in) in paths {
+                #[cfg(target_os = "macos")]
+                if path
+                    .parent()
+                    .is_some_and(|parent| listed.contains_key(parent))
+                {
+                    // An ancestor arrived in the same batch. Its walk already covered this item.
+                    continue;
+                }
                 if self.stopped.load(Ordering::Relaxed) {
                     return;
                 }
@@ -259,7 +280,8 @@ impl Shared {
                     }
                     None => path,
                 };
-                let walk = moved_in && descends_into(&entry);
+                // FSEvents can report just the directory for a populated tree moved in.
+                let walk = moved_in && descends_into(&entry) && !self.opts.roots.contains(&path);
                 self.overlay
                     .lock()
                     .record(path.clone(), Some(Seen::of(&entry)));
@@ -273,6 +295,8 @@ impl Shared {
             self.forget_what_is_gone(&dirs, &listed);
             self.applied_up_to(positions);
             self.drop_needless_removals();
+            self.revision.fetch_add(1, Ordering::Release);
+            (self.on_change)();
             let recorded = self.overlay.lock().len();
             if recorded > OVERLAY_MAX {
                 self.request_build(Rebuild::OverlayFull(recorded));
@@ -379,7 +403,25 @@ impl Shared {
     ) -> bool {
         let mut stack = vec![dir.to_path_buf()];
         let mut count = 0usize;
+        #[cfg(target_os = "macos")]
+        let boundary = crate::index::Boundary::of(&self.opts.roots);
         while let Some(dir) = stack.pop() {
+            #[cfg(target_os = "macos")]
+            if boundary.stops(&dir)
+                || self.rules().excluded.iter().any(|p| dir.starts_with(p))
+                || (self.opts.skip_build_dirs
+                    && dir.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy().to_lowercase();
+                        crate::index::is_named_build_dir(&name)
+                            || (name == "target"
+                                && dir
+                                    .parent()
+                                    .is_some_and(|parent| parent.join("Cargo.toml").is_file()))
+                    }))
+                || !is_indexable(&self.opts.roots, &dir)
+            {
+                continue;
+            }
             let Ok(iter) = self.fs.read_dir(&dir) else {
                 continue;
             };

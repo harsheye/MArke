@@ -42,7 +42,10 @@ fn detail(cx: &mut VisualTestContext) -> String {
 /// lets it go on. A click on Pause doesn't open the list of operations, as a click elsewhere on
 /// the toast does.
 #[gpui::test]
-#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    ignore = "written with Windows paths"
+)]
 fn the_toast_pauses_and_resumes_a_running_job(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let release = super::quiet_toasts::hold_operations(&shell);

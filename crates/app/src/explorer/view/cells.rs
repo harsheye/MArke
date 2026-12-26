@@ -443,7 +443,7 @@ impl KnownHere {
 /// keeps the plain folder (the user's own folder).
 pub(super) const fn known_glyph(kind: KnownFolder) -> Option<Icon> {
     match kind {
-        KnownFolder::Profile => None,
+        KnownFolder::Profile | KnownFolder::Shared => None,
         KnownFolder::Desktop => Some(Icon::KfDesktop),
         KnownFolder::Downloads => Some(Icon::KfDownload),
         KnownFolder::Documents => Some(Icon::KfDocuments),

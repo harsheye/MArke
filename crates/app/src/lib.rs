@@ -145,6 +145,7 @@ mod shell;
 mod shell_host;
 mod spring;
 mod texts;
+pub(crate) const APP_NAME: &str = if cfg!(target_os = "macos") { "Marke" } else { "Arke" };
 #[cfg(windows)]
 mod thumb_host;
 mod touch_hold;
@@ -376,7 +377,17 @@ fn app_main(mut args: Args) {
     {
         args.path = Some(abs);
     }
-    args.path = args.path.take().map(open_request::into_archive);
+    // Even probing a launch path for archives can prompt for protected folders.
+    #[cfg(target_os = "macos")]
+    let introduce_access = platform::macos::access::needs_intro(
+        args.background || args.embedding || args.quit,
+        args.window_bench().is_some(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let introduce_access = false;
+    if !introduce_access {
+        args.path = args.path.take().map(open_request::into_archive);
+    }
 
     // `arke --quit` (the installer before it replaces the exe): returns once the resident Arke is
     // gone, so its files are free.
@@ -427,7 +438,11 @@ fn app_main(mut args: Args) {
         return;
     }
     let linger = shell_window(&args);
-    let listener = if args.background || args.embedding {
+    // The Mac login helper uses LaunchServices for single-instance startup.
+    // There is no Windows resident pipe to acquire on this path.
+    let listener = if cfg!(marke_intents) && args.background && !args.embedding {
+        None
+    } else if args.background || args.embedding {
         // Background launch: if a resident process exists we're not needed; otherwise become
         // resident without a window. Started by COM, the folders come through the class.
         // Elevated, there is nothing to do (see above).
@@ -501,7 +516,7 @@ fn app_main(mut args: Args) {
     // pane's own listing.
     let ahead = start_path
         .as_deref()
-        .filter(|_| !background && bench.is_none())
+        .filter(|_| !introduce_access && !background && bench.is_none())
         .and_then(explorer::ahead::ColdStart::begin);
     // The folder verbs may call the resident Arke over COM (#340).
     if resident && bench.is_none() && platform::takeover::registration_allowed() {
@@ -526,7 +541,15 @@ fn app_main(mut args: Args) {
     let app = application()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::Explicit);
-    app.run(move |cx: &mut App| {
+    #[cfg(marke_intents)]
+    platform::macos::intents::install_viewer();
+    let launch = move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        let start_path = if introduce_access {
+            start_path.map(open_request::into_archive)
+        } else {
+            start_path
+        };
         if elevated && !resident {
             cx.set_global(explorer::AdminAlone);
         }
@@ -553,6 +576,8 @@ fn app_main(mut args: Args) {
         );
         // Keys, with the shortcuts changed in Settings
         commands::init(&store, cx);
+        #[cfg(target_os = "macos")]
+        platform::macos::menus(cx);
         // Per-folder views, next to the settings file; benchmarks keep them in memory only
         folder_views::FolderViewStore::init(
             if bench.is_some() {
@@ -685,7 +710,14 @@ fn app_main(mut args: Args) {
         }
         let benchmarking = bench.is_some();
         finish_first::init(services.clone(), cx);
-        quit_with_last_window(resident, cx);
+        // The packaged Mac app owns the global Quick Search shortcut until Quit.
+        #[cfg(marke_intents)]
+        let quick_search = !benchmarking && !platform::macos::access::root();
+        #[cfg(not(marke_intents))]
+        let quick_search = false;
+        if !quick_search {
+            quit_with_last_window(resident, cx);
+        }
         if !background && bench.is_none() {
             note_launch(start_path.as_deref(), start_page, start_new_window);
         }
@@ -703,6 +735,10 @@ fn app_main(mut args: Args) {
         if !first_window_opened && !resident {
             cx.quit();
             return;
+        }
+        #[cfg(marke_intents)]
+        if !benchmarking {
+            platform::macos::intents::start(cx, services.clone());
         }
         if let Some(text) = start_search.filter(|_| first_window_opened) {
             search_computer(cx, text);
@@ -735,5 +771,33 @@ fn app_main(mut args: Args) {
         if !background {
             cx.activate(true);
         }
+    };
+    #[cfg(marke_intents)]
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            platform::macos::intents::reopen();
+        }
+    });
+    app.run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        if introduce_access {
+            cx.activate(true);
+            // AppKit pumps display and focus events inside runModal. Return from
+            // Application::run's callback before showing it so those events can
+            // borrow GPUI's App. Do not start watchers until the user is done.
+            cx.spawn(async move |cx| {
+                let quit = platform::macos::access::introduce();
+                cx.update(move |cx| {
+                    if quit {
+                        cx.quit();
+                    } else {
+                        launch(cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        launch(cx);
     });
 }

@@ -5,10 +5,16 @@
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, App, Context, div, prelude::*};
+#[cfg(not(target_os = "macos"))]
+use gpui::prelude::*;
+use gpui::{AnyElement, Context};
+#[cfg(not(target_os = "macos"))]
+use gpui::{App, div};
 use rust_i18n::t;
 
-use super::rows::{card, choice, needs, sub_row, sub_row_with, switch};
+use super::rows::{card, choice, switch};
+#[cfg(not(target_os = "macos"))]
+use super::rows::{needs, sub_row, sub_row_with};
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
 use crate::settings::{Settings, StartLocation};
@@ -27,10 +33,12 @@ pub(in crate::workspace) const START_MENU_TITLE: &str = if cfg!(windows) {
 };
 
 /// `row`, dimmed in a portable copy.
+#[cfg(not(target_os = "macos"))]
 fn unless_portable(row: AnyElement) -> AnyElement {
     needs(!crate::paths::is_portable(), row)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn autostart(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     unless_portable(card(
         Icon::Bolt,
@@ -42,6 +50,7 @@ pub(super) fn autostart(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElem
     ))
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn tray_icon(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     card(
         Icon::Tray,
@@ -54,6 +63,7 @@ pub(super) fn tray_icon(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElem
     )
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn keep_running(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     // Run as administrator or another account alone, this copy never stays in the background
     // (#1118): said, so the switch doesn't seem to do nothing.
@@ -130,6 +140,7 @@ pub(super) fn single_window(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> Any
 /// "Open folders in Arke". While it is on but programs running as administrator still open File
 /// Explorer (the approval to register Arke for them was declined, or the setting was on before
 /// Arke asked), a line under it says so, with "Fix" to ask again (#451, #629).
+#[cfg(not(target_os = "macos"))]
 pub(super) fn takeover(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let on = p.s.open_folders_in_arke;
     let row = card(
@@ -152,6 +163,7 @@ pub(super) fn takeover(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElem
 /// `row` with the line about the taskbar's File Explorer icon under it, where Windows sends that
 /// icon straight to File Explorer so the setting can't take it over (#1281). Text only: Windows
 /// lets a program pin itself to the taskbar only by the user's own hand.
+#[cfg(not(target_os = "macos"))]
 fn icon_line(row: AnyElement, shown: bool) -> AnyElement {
     if !shown {
         return row;
@@ -172,6 +184,7 @@ fn icon_line(row: AnyElement, shown: bool) -> AnyElement {
 }
 
 /// `row` with the line about programs running as administrator under it, while it applies.
+#[cfg(not(target_os = "macos"))]
 fn admin_line(row: AnyElement, on: bool, cx: &App) -> AnyElement {
     let status = crate::platform::takeover::admin_programs_status(cx);
     if !status.shows_line(on) {
@@ -196,6 +209,7 @@ fn admin_line(row: AnyElement, on: bool, cx: &App) -> AnyElement {
 }
 
 /// Win+E too: a line of "Open folders in Arke", which it turns on.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     unless_portable(sub_row_with(
         t!("settings.win_e"),
@@ -218,6 +232,7 @@ pub(super) fn win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement 
 }
 
 /// The Start menu shortcut; not shown for an installed copy, whose installer made one.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn start_menu(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     unless_portable(card(
         Icon::WindowStart,
@@ -228,4 +243,48 @@ pub(super) fn start_menu(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEle
             st.start_menu_offered = true;
         }),
     ))
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_login(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents;
+    use gpui::prelude::*;
+    let status = intents::login_status();
+    let description = match status {
+        2 => "Approval needed in System Settings → General → Login Items. Click to review.",
+        -1 => "Login item unavailable. Use the signed Marke app in your user account.",
+        _ if !p.s.global_search || !p.s.mac_quick_enabled =>
+            "Starts without a window. Enable Search this Mac and Quick Search for the shortcut.",
+        _ => "Runs in the background without opening a window so Quick Search is ready.",
+    };
+    card(
+        Icon::Bolt,
+        t!("settings.mac_login"),
+        Some(Cow::Borrowed(description)),
+        crate::components::Switch::new("mac-login", status == 1)
+            .key_stop()
+            .on_toggle(|enabled, window, _| {
+                intents::set_login(enabled);
+                window.refresh();
+            })
+            .into_any_element(),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_viewer(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents;
+    use gpui::prelude::*;
+    card(
+        Icon::Search,
+        t!("settings.mac_viewer"),
+        Some(Cow::Borrowed("Show browser downloads and other apps’ revealed files in Marke. Restart those apps if needed. Turn off to restore the previous file viewer.")),
+        crate::components::Switch::new("mac-file-viewer", intents::is_viewer())
+            .key_stop()
+            .on_toggle(|enabled, window, _| {
+                intents::set_viewer(enabled);
+                window.refresh();
+            })
+            .into_any_element(),
+    )
 }

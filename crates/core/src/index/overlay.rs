@@ -307,7 +307,10 @@ impl Overlay {
                 continue;
             }
             let modified = i64::try_from(info.modified).unwrap_or(i64::MAX);
-            if !query.accepts(&name, info.is_dir, info.size, modified) {
+            if !query.context_matches(path)
+                || !query.accepts_parent(path.parent().unwrap_or(path))
+                || !query.accepts(&name, info.is_dir, info.size, modified)
+            {
                 continue;
             }
             // `score` gives the same score as `indices`; the positions are only needed for the

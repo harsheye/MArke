@@ -124,6 +124,44 @@ pub(crate) struct ShelfDrag {
 }
 
 impl DraggedFiles {
+    /// GPUI promotes the original drag to NSDraggingSession at the window edge.
+    /// Use the frozen list selection so navigation during a drag cannot change the payload.
+    pub(crate) fn finder_payload(
+        &self,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::ExternalDragPayload> {
+        if self.recycled.is_some() {
+            return None;
+        }
+        let items = if let Some(shelf) = &self.shelf {
+            let folders: std::collections::HashSet<_> = crate::shelf::ShelfStore::global_ref(cx)
+                .into_iter()
+                .flat_map(|s| s.shelf().items())
+                .filter(|item| item.is_dir)
+                .map(|item| &item.path)
+                .collect();
+            shelf
+                .paths
+                .iter()
+                .map(|p| {
+                    (
+                        p.clone(),
+                        shelf.kind == FileKind::Folder || folders.contains(p),
+                    )
+                })
+                .collect()
+        } else {
+            self.items(cx)
+        };
+        if items.is_empty() || items.iter().any(|(p, _)| !p.is_absolute() || off_disk(p)) {
+            return None;
+        }
+        Some(gpui::ExternalDragPayload::Files(gpui::FileDragPaths::new(
+            items,
+        )))
+    }
+
     /// A drag from the list of `source`, starting on item `ix`.
     pub(crate) const fn from_list(source: WeakEntity<Explorer>, ix: usize) -> Self {
         Self {
@@ -468,6 +506,11 @@ impl DragPreview {
             grab,
             ..Self::new(dragged, cx)
         };
+        // On AppKit, GPUI already observes the edge and owns the session until
+        // the native drag ends. Don't race it with the Windows/Linux handoff.
+        if cfg!(target_os = "macos") {
+            return preview;
+        }
         let paths = dragged.paths(cx);
         // An Esc from before this drag doesn't count (`render_drag_out`).
         if let Some(source) = dragged.source.upgrade() {
@@ -1253,8 +1296,10 @@ impl FileDrag {
             volume: if on_disk { common_volume(list) } else { None },
             allowed: Allowed {
                 copy: sys::drop_allows(DropEffect::Copy),
-                moves: sys::drop_allows(DropEffect::Move),
-                links: sys::drop_allows(DropEffect::Link),
+                // GPUI advertises Copy to Finder. Never remove an outside source
+                // after accepting it as a copy, even on the same volume.
+                moves: !cfg!(target_os = "macos") && sys::drop_allows(DropEffect::Move),
+                links: !cfg!(target_os = "macos") && sys::drop_allows(DropEffect::Link),
             },
             paths: Arc::new(list.to_vec()),
             recycled: None,

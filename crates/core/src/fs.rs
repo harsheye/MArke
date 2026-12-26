@@ -33,6 +33,9 @@ pub type WatchCallback = Box<dyn Fn(WatchEvent) + Send + Sync>;
 pub enum WatchEvent {
     /// These paths may have changed (created, deleted, modified, renamed).
     Changed(Vec<PathBuf>),
+    /// A macOS creation or rename can bring an entire tree with no descendant events.
+    #[cfg(target_os = "macos")]
+    Arrived(Vec<PathBuf>),
     /// Events were lost (buffer overflow etc.); relist the directory.
     Rescan,
     /// A tree watch covers only part of the tree from now on: the system's limit on watched
@@ -74,6 +77,10 @@ pub enum ChangeEvent {
 impl From<WatchEvent> for ChangeEvent {
     fn from(event: WatchEvent) -> Self {
         match event {
+            #[cfg(target_os = "macos")]
+            WatchEvent::Arrived(paths) => {
+                Self::Changed(paths.into_iter().map(Change::Unknown).collect())
+            }
             WatchEvent::Changed(paths) => {
                 Self::Changed(paths.into_iter().map(Change::Unknown).collect())
             }
@@ -201,6 +208,15 @@ pub trait Fs: Send + Sync + 'static {
     /// [`Fs::read_dir`]; the real file system skips building an [`Entry`] for each file.
     fn scan_sizes(&self, dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Result<()> {
         scan_sizes_by_listing(self, dir, each)
+    }
+    /// Folder display totals may use allocated space. Copy jobs still use logical lengths.
+    fn scan_display_sizes(
+        &self,
+        dir: &Path,
+        _seen: &mut std::collections::HashSet<u64>,
+        each: &mut dyn FnMut(SizeItem),
+    ) -> io::Result<()> {
+        self.scan_sizes(dir, each)
     }
     /// What the archive says of the folder `folder` in it and of its items
     /// ([`crate::archive_fs::ArchiveFs::facts`]). Only places in archives have any.
@@ -388,12 +404,33 @@ impl Fs for RealFs {
         Ok(Entry::from_metadata(&name, &meta, || path.to_path_buf()))
     }
 
+    #[cfg(target_os = "macos")]
+    fn listed_name(&self, path: &Path) -> Option<String> {
+        // Both spellings of a case-only rename can still stat on default APFS.
+        if path.is_symlink() {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        let name = canonical.file_name()?;
+        (path.file_name() != Some(name)).then(|| name.to_string_lossy().into_owned())
+    }
+
     #[cfg(windows)]
     fn listed_name(&self, path: &Path) -> Option<String> {
         debug_assert_not_ui_thread("listed_name", path);
         let listed = crate::winfs::listed_name(path)?;
         (path.file_name() != Some(listed.as_os_str()))
             .then(|| listed.to_string_lossy().into_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn folds_case(&self, folder: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: path is NUL-terminated and remains alive throughout pathconf.
+        unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
     }
 
     #[cfg(target_os = "linux")]
@@ -460,6 +497,17 @@ impl Fs for RealFs {
     fn watch(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>> {
         debug_assert_not_ui_thread("watch", path);
         watch_with(path, notify::RecursiveMode::NonRecursive, on_event)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scan_display_sizes(
+        &self,
+        dir: &Path,
+        seen: &mut std::collections::HashSet<u64>,
+        each: &mut dyn FnMut(SizeItem),
+    ) -> io::Result<()> {
+        debug_assert_not_ui_thread("scan_display_sizes", dir);
+        crate::mac_sizes::scan(dir, seen, each)
     }
 
     #[cfg(windows)]
@@ -539,6 +587,16 @@ fn watch_with(
 fn forward(on_event: &WatchCallback, res: notify::Result<notify::Event>) {
     match res {
         Ok(event) if event.need_rescan() => on_event(WatchEvent::Rescan),
+        #[cfg(target_os = "macos")]
+        Ok(event)
+            if matches!(
+                event.kind,
+                notify::EventKind::Create(_)
+                    | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+            ) =>
+        {
+            on_event(WatchEvent::Arrived(event.paths))
+        }
         Ok(event) => on_event(WatchEvent::Changed(event.paths)),
         Err(_) => on_event(WatchEvent::Rescan),
     }

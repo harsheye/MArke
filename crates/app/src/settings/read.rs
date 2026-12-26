@@ -100,7 +100,8 @@ settings! {
         external_preview external_preview_switch global_search search_skip_build_dirs
         search_history remember_folders remember_commands home_recent_files search_network
         search_network_auto search_network_excluded
-        search_skipped_drives search_excluded net_places net_places_removed remote_places
+        mac_quick_enabled mac_quick_key mac_quick_files mac_quick_folders mac_quick_volumes
+        mac_volume_ids mac_folder_bookmarks mac_user_files mac_sort_migrated mac_shared mac_external mac_search_folders search_skipped_drives search_excluded net_places net_places_removed remote_places
         insecure_http dav_redirects place_names favorite_names favorite_files hidden_places sidebar_collapsed
         sidebar_peek sidebar_follow
         layout_tip_seen font background_image background_opacity ui_scale sidebar_width

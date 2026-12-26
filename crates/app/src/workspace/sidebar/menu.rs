@@ -649,7 +649,7 @@ impl Workspace {
                 ));
             }
             // A disc can't be formatted or cleaned up here: File Explorer doesn't offer either.
-            if drive && !view.services.shell.is_optical(path) {
+            if !cfg!(target_os = "macos") && drive && !view.services.shell.is_optical(path) {
                 if !is_system_drive(path) {
                     items.push(row(
                         t!("menu.format_drive"),
@@ -661,7 +661,7 @@ impl Workspace {
                     SidebarAction::DiskCleanup(place.clone()),
                 ));
             }
-            if mapped || net_place {
+            if !cfg!(target_os = "macos") && (mapped || net_place) {
                 items.push(row(
                     if crate::global_search::is_searched(settings, path) {
                         t!("sidebar.unsearch_network")

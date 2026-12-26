@@ -53,7 +53,7 @@ pub use search::{Search, SearchResult};
 pub use sizes::IndexedDirSize;
 
 mod build;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use build::Boundary;
 mod merge;
 mod overlay;
@@ -381,7 +381,7 @@ impl IndexHit {
     }
 
     /// A hit for an item found outside the index (see [`crate::rank::frecent_hits`]).
-    pub(crate) const fn new(
+    pub const fn new(
         path: PathBuf,
         is_dir: bool,
         size: u64,
@@ -982,6 +982,10 @@ pub fn roots_label(roots: &[PathBuf]) -> String {
 /// duplicates), not cloud placeholder folders (listing recalls from the cloud), not
 /// hidden+system folders or the recycle bin.
 pub fn descends_into(entry: &Entry) -> bool {
+    #[cfg(target_os = "macos")]
+    if mac_opaque_folder(&entry.name) {
+        return false;
+    }
     lists_into(entry) && !entry.is_cloud_placeholder()
 }
 
@@ -995,9 +999,43 @@ pub fn lists_into(entry: &Entry) -> bool {
         && (!entry.is_hidden() || !entry.is_system())
 }
 
+/// Keep bundles and hidden directories as single entries, including for live changes.
+#[cfg(target_os = "macos")]
+pub fn mac_opaque_folder(name: &str) -> bool {
+    name.starts_with('.')
+        || name.rsplit_once('.').is_some_and(|(_, ext)| {
+            [
+                "app",
+                "bundle",
+                "framework",
+                "photoslibrary",
+                "photolibrary",
+                "musiclibrary",
+                "rtfd",
+                "pages",
+                "numbers",
+                "key",
+            ]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
+}
+
 /// Whether a watched path is recorded: inside the indexed roots and not in a skipped system
 /// folder (e.g. a file moved to the recycle bin).
 pub fn is_indexable(roots: &[PathBuf], path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if !roots.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|rel| {
+            rel.parent().is_some_and(|parent| {
+                !parent
+                    .components()
+                    .any(|p| mac_opaque_folder(&p.as_os_str().to_string_lossy()))
+            })
+        })
+    }) {
+        return false;
+    }
     roots.iter().any(|r| path.starts_with(r))
         && !path.components().any(|c| {
             let c = c.as_os_str().to_string_lossy().to_lowercase();

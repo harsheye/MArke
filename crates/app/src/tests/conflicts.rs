@@ -789,3 +789,31 @@ fn every_button_of_the_conflict_dialog_works_from_the_keyboard(cx: &mut TestAppC
     assert!(!asking(&view, cx));
     assert_eq!(settled(&shell).len(), 1);
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_operations_move_here_conflict(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir("/src", vec![dated("a.txt", 5, 2000)]);
+    fs.insert_dir("/dst", vec![dated("a.txt", 7, 1000)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), "/src");
+    wait_until(cx, &view, "load", loaded("/src"));
+    cx.simulate_keystrokes("down cmd-c");
+    wait_shell("copy", || shell.clipboard().is_some());
+    view.update(cx, |v, cx| v.navigate("/dst".into(), NavKind::New, cx));
+    wait_until(cx, &view, "destination", loaded("/dst"));
+    cx.simulate_keystrokes("cmd-alt-v");
+    wait_until(cx, &view, "conflict", |v| v.conflict_rows().is_some());
+    assert_eq!(rows(&view, cx), [("a.txt".into(), true, Choice::KeepBoth)]);
+    assert!(settled(&shell).is_empty());
+    assert_eq!(
+        cx.update(|_, cx| OpCenter::jobs(cx).last().unwrap().detail()),
+        t!("ops.state_asking")
+    );
+    cx.simulate_keystrokes("right enter");
+    wait_until(cx, &view, "finish", |v| v.running.count() == 0);
+    let [op] = settled(&shell).try_into().unwrap();
+    assert!(op.is_move());
+    assert_eq!(op.items, [placed("/src/a.txt", "/dst", Landing::Replaces)]);
+}

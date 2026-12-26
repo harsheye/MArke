@@ -283,17 +283,39 @@ fn common_dir(git: &Path) -> PathBuf {
 }
 
 fn main() {
-    // Arke runs on Windows only for now: say so up front. On other systems the platform layer is
-    // stand-ins that answer "unsupported" (`platform/unported.rs`), enough for CI to check that
-    // shared code builds there, not for an app that works. `ARKE_UNPORTED=1` builds it anyway.
+    println!("cargo:rustc-check-cfg=cfg(marke_intents)");
+    println!("cargo:rerun-if-env-changed=MARKE_INTENTS");
+    if let Ok(dir) = std::env::var("MARKE_INTENTS") {
+        println!("cargo:rerun-if-changed={dir}/Marke.o");
+        println!("cargo:rustc-cfg=marke_intents");
+        let swift = std::fs::read_to_string(format!("{dir}/swiftpath")).unwrap();
+        println!("cargo:rustc-link-search=native={}", swift.trim());
+        println!("cargo:rustc-link-search=native=/usr/lib/swift");
+        println!("cargo:rustc-link-arg={dir}/Marke.o");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let bridges = ["src/platform/macos/quicklook.m", "src/platform/macos/access.m", "src/platform/macos/open.m"];
+        for path in bridges {
+            println!("cargo:rerun-if-changed={path}");
+        }
+        cc::Build::new()
+            .files(bridges)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("arke_quicklook");
+        for framework in ["AppKit", "UniformTypeIdentifiers", "Quartz", "QuickLookThumbnailing", "CoreGraphics"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
+    // macOS prototype uses the native GPUI backend.
     println!("cargo:rerun-if-env-changed=ARKE_UNPORTED");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-        && std::env::var_os("ARKE_UNPORTED").is_none()
+    if !matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("windows" | "macos")
+    ) && std::env::var_os("ARKE_UNPORTED").is_none()
     {
-        println!(
-            "cargo::error=Arke builds for Windows only for now. See \"Will there be a Linux or \
-             macOS version?\" in the README: https://github.com/Koimsurai/Arke#faq"
-        );
+        println!("cargo::error=Set ARKE_UNPORTED=1 for experimental targets.");
         return;
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());

@@ -925,6 +925,7 @@ pub(super) const fn known_icon(kf: KnownFolder) -> Icon {
     match kf {
         // A person, not the house: the house is the Home page.
         KnownFolder::Profile => Icon::KfUser,
+        KnownFolder::Shared => Icon::Folder,
         KnownFolder::Desktop => Icon::KfDesktop,
         KnownFolder::Downloads => Icon::KfDownload,
         KnownFolder::Documents => Icon::KfDocuments,

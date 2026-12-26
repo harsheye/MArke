@@ -230,7 +230,7 @@ impl Explorer {
                     .filter(|(_, is_dir)| *is_dir)
                     .take(crate::explorer::search_select::MAX_LOCATION_TABS)
                 {
-                    crate::instance::open_new_window(Some(path));
+                    crate::app_windows::new_window(Some(path), &self.services, cx);
                 }
             }
             C::OpenWith(ix) => {
@@ -241,6 +241,10 @@ impl Explorer {
                 match (targets.first().cloned(), app) {
                     (Some((path, _)), Some(app)) if in_archive(&path) => {
                         self.open_packed_with(path, app, cx);
+                    }
+                    #[cfg(target_os = "macos")]
+                    (Some((path, _)), Some(app)) if app.extension().is_some_and(|e| e == "app") => {
+                        self.open_with_type_app(path, app.to_string_lossy().into_owned(), Self::owner_from(window));
                     }
                     (Some((path, _)), Some(app)) => {
                         crate::explorer::spawn_thread("open-with", move || {

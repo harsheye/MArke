@@ -24,8 +24,16 @@ use crate::theme;
 pub(super) fn global_search(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     card(
         Icon::Search,
-        t!("settings.global_search"),
-        Some(t!("settings.global_search_desc")),
+        if cfg!(target_os = "macos") {
+            Cow::Borrowed("Search this Mac")
+        } else {
+            t!("settings.global_search")
+        },
+        Some(if cfg!(target_os = "macos") {
+            Cow::Borrowed("Search selected folders with ⌘K. Names and metadata stay on this Mac.")
+        } else {
+            t!("settings.global_search_desc")
+        }),
         switch("global-search", p.s.global_search, |st| {
             st.global_search = !st.global_search;
         }),
@@ -83,6 +91,15 @@ pub(super) fn index_status(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> Any
     }
     let status =
         crate::global_search::GlobalSearch::global(cx).map_or_default(|g| g.read(cx).status);
+    #[cfg(target_os = "macos")]
+    if crate::global_search::GlobalSearch::needs_folders(cx) {
+        return card(
+            Icon::Folder,
+            title,
+            Some(Cow::Borrowed("Add a folder below to start indexing.")),
+            div().into_any_element(),
+        );
+    }
     let service = crate::global_search::GlobalSearch::local_service(cx);
     let roots = service
         .as_ref()
@@ -96,7 +113,15 @@ pub(super) fn index_status(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> Any
         Icon::Search,
         title,
         Some(Cow::Owned(summary(status, last, now))),
-        div().into_any_element(),
+        if cfg!(target_os = "macos") {
+            text_button("mac-index-rebuild", "Rebuild", |_, _, cx| {
+                if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
+                    global.read(cx).rebuild();
+                }
+            })
+        } else {
+            div().into_any_element()
+        },
     )];
     for root in &roots {
         rows.push(row(
@@ -151,6 +176,17 @@ fn summary(status: IndexStatus, last: Option<SystemTime>, now: SystemTime) -> St
                 parts.push(t!("settings.index_status_updating").into_owned());
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if status.count.is_some() && status.scanning.is_none() {
+        parts.push(
+            if status.live {
+                "Live updates on"
+            } else {
+                "Check folder access or rebuild"
+            }
+            .to_owned(),
+        );
     }
     parts.extend(last.and_then(|at| changed_text(at, now)));
     parts.join(sep.as_ref())
@@ -288,7 +324,58 @@ pub(super) fn service(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyEleme
 /// A switch per local disk, the box that finds a folder to leave out (`exclude_box.rs`) with what
 /// it found, and the folders left out, which can be put back.
 pub(super) fn drives(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    #[cfg(not(target_os = "macos"))]
     let mut rows = drive_rows(p.s, crate::platform::sys::fixed_drive_roots());
+    #[cfg(target_os = "macos")]
+    let mut rows = {
+        use crate::global_search::GlobalSearch;
+        let mut locations = vec![card(
+            Icon::Folder,
+            "Indexed folders",
+            Some(Cow::Borrowed(
+                "Marke searches selected folders and drives using its live index and Spotlight. Try spotlight:invoice in Search this Mac. Add a folder again to renew access. Removing it stops indexing and leaves macOS permissions unchanged.",
+            )),
+            text_button("mac-index-add", "Add folders…", |_, _, cx| {
+                GlobalSearch::choose_folders(cx)
+            }),
+        )];
+        locations.push(card(
+            Icon::Folder, "My files",
+            Some(Cow::Borrowed("Replace indexed locations with your home folder except Applications, Library and hidden folders. To switch back, remove the home folder and add individual folders.")),
+            text_button("mac-index-home", "Use My Files", |_, _, cx| {
+                GlobalSearch::choose_home(cx)
+            }),
+        ));
+        for (ix, folder) in p.s.mac_search_folders.iter().enumerate() {
+            let target = folder.clone();
+            locations.push(network_row(
+                ("mac-index-root", ix),
+                Icon::Folder,
+                folder,
+                if !crate::platform::macos::volumes::matches(folder, p.s.mac_volume_ids.get(folder))
+                {
+                    Some("Offline or different disk · reconnect the original disk".to_owned())
+                } else if GlobalSearch::global(cx)
+                    .is_some_and(|g| g.read(cx).unavailable_folders.contains(folder))
+                {
+                    Some("Unavailable · check permissions or add the folder again".to_owned())
+                } else {
+                    None
+                },
+                false,
+                "Remove".to_owned(),
+                move |st| {
+                    if target == crate::platform::paths::home() {
+                        st.mac_user_files = false;
+                    }
+                    st.mac_volume_ids.remove(&target);
+                    st.mac_folder_bookmarks.remove(&target);
+                    st.mac_search_folders.retain(|root| root != &target);
+                },
+            ));
+        }
+        locations
+    };
     let finder = &p.panel.exclude_box;
     rows.push(finder.row(p.window, cx));
     rows.extend(finder.found().iter().enumerate().map(|(ix, folder)| {
@@ -572,6 +659,7 @@ fn network_search_rows(s: &crate::settings::Settings, cx: &App) -> Vec<AnyElemen
 }
 
 /// Element ids (must be `'static`), one per drive letter.
+#[cfg(not(target_os = "macos"))]
 macro_rules! drive_ids {
     ($prefix:literal) => {
         [
@@ -606,9 +694,11 @@ macro_rules! drive_ids {
 }
 
 /// Search scope switches, one per drive letter.
+#[cfg(not(target_os = "macos"))]
 const DRIVE_SWITCH_IDS: [&str; 26] = drive_ids!("search-drive-");
 
 /// The `'static` id for `root`'s drive letter from `ids`.
+#[cfg(not(target_os = "macos"))]
 fn drive_id(ids: &[&'static str; 26], root: &std::path::Path) -> Option<&'static str> {
     let letter = root.to_string_lossy().chars().next()?.to_ascii_uppercase();
     letter
@@ -617,6 +707,7 @@ fn drive_id(ids: &[&'static str; 26], root: &std::path::Path) -> Option<&'static
 }
 
 /// Search scope: a switch per local disk.
+#[cfg(not(target_os = "macos"))]
 fn drive_rows(s: &Settings, drives: Vec<PathBuf>) -> Vec<AnyElement> {
     let mut rows: Vec<AnyElement> = Vec::new();
     for root in drives {
@@ -768,4 +859,58 @@ mod tests {
     fn no_hot_folders_no_entries() {
         assert!(hot_entries(Vec::new(), &[p(r"C:\x")]).is_empty());
     }
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_quick_enabled(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Search,
+        t!("settings.mac_quick_enabled"),
+        Some(Cow::Borrowed("Search indexed locations over other apps, even with all Marke windows closed. Use ⌘Q to quit.")),
+        switch("mac-quick-enabled", p.s.mac_quick_enabled, |s| {
+            s.mac_quick_enabled = !s.mac_quick_enabled;
+        }),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_quick_key(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents;
+    let desc = if !cfg!(test) && p.s.mac_quick_enabled && !intents::registered() {
+        "Shortcut unavailable. Choose another combination."
+    } else {
+        "Click Edit, press a shortcut or choose the keys, then click Save."
+    };
+    sub_row_with(
+        t!("settings.mac_quick_key"),
+        Some(Cow::Borrowed(desc)),
+        text_button("mac-quick-key", format!("{}   Edit…", p.s.mac_quick_key), |_, _, _| intents::record()),
+    )
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_quick_files(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(t!("settings.mac_quick_files"), None,
+        switch("mac-quick-files", p.s.mac_quick_files, |s| {
+            s.mac_quick_files = !s.mac_quick_files;
+            if !s.mac_quick_files { s.mac_quick_folders = true; }
+        }))
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_quick_folders(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(t!("settings.mac_quick_folders"), None,
+        switch("mac-quick-folders", p.s.mac_quick_folders, |s| {
+            s.mac_quick_folders = !s.mac_quick_folders;
+            if !s.mac_quick_folders { s.mac_quick_files = true; }
+        }))
+}
+
+#[cfg(marke_intents)]
+pub(super) fn mac_quick_volumes(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(t!("settings.mac_quick_volumes"),
+        Some(Cow::Borrowed("Include indexed external drives and mounted shares.")),
+        switch("mac-quick-volumes", p.s.mac_quick_volumes, |s| {
+            s.mac_quick_volumes = !s.mac_quick_volumes;
+        }))
 }

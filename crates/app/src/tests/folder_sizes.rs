@@ -647,3 +647,56 @@ fn a_folder_size_walk_that_panics_still_lets_the_list_sort(cx: &mut TestAppConte
         crate::explorer::FolderSize::Unknown
     );
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_live_sort_across_files_and_folders(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        "/sort",
+        vec![
+            dir("Pictures"),
+            dir("Desktop"),
+            file("mac.log", 21_000_000),
+            file("a.log", 182),
+        ],
+    );
+    fs.insert_dir("/sort/Pictures", vec![file("photo", 28_000_000_000)]);
+    fs.insert_dir("/sort/Desktop", vec![file("notes", 735_000)]);
+    let shell = Arc::new(FakeShell::default());
+    shell.local_disks.lock().push(PathBuf::from("/"));
+    let (view, cx) = setup(cx, fs, shell, "/sort");
+    wait_until(cx, &view, "load", loaded("/sort"));
+    for (column, ascending, expected) in [
+        (
+            SortColumn::Size,
+            false,
+            ["Pictures", "mac.log", "Desktop", "a.log"],
+        ),
+        (
+            SortColumn::Size,
+            true,
+            ["a.log", "Desktop", "mac.log", "Pictures"],
+        ),
+        (
+            SortColumn::Name,
+            true,
+            ["a.log", "Desktop", "mac.log", "Pictures"],
+        ),
+        (
+            SortColumn::Name,
+            false,
+            ["Pictures", "mac.log", "Desktop", "a.log"],
+        ),
+    ] {
+        view.update(cx, |v, cx| {
+            v.set_sort(SortSpec::by(column, ascending, true), cx)
+        });
+        wait_until_ticking(cx, &view, "mixed sort", |v| {
+            names(v) == expected
+                && v.model.as_ref().is_some_and(|m| {
+                    m.sorted_by.column == column && m.sorted_by.ascending == ascending
+                })
+        });
+    }
+}

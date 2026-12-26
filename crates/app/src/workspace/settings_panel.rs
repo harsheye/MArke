@@ -97,6 +97,8 @@ fn page_max_w() -> gpui::Pixels {
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", OpenSettings, Some("Workspace")),
         KeyBinding::new("escape", CloseSettings, Some("SettingsPage")),
         KeyBinding::new("up", DropdownUp, Some("SettingsPage")),
         KeyBinding::new("down", DropdownDown, Some("SettingsPage")),
@@ -614,6 +616,25 @@ impl Workspace {
 
     /// Browse button: the Windows "Open" dialog (in its own process, owned by this window) on a
     /// background thread; the chosen file is applied when it closes.
+    #[cfg(target_os = "macos")]
+    pub(super) fn browse(&mut self, what: Browse, _: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = picker.await
+                && let Some(path) = paths.pop()
+            {
+                let _ = this.update(cx, |this, cx| this.picked(what, path, cx));
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn browse(&mut self, what: Browse, window: &mut Window, cx: &mut Context<Self>) {
         let settings = SettingsStore::global(cx).read(cx).settings.clone();
         let downloads = self

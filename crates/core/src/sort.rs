@@ -698,6 +698,14 @@ impl SortSpec {
             return ranked.into_iter().map(|(_, _, e)| e.clone()).collect();
         }
         keyed.sort_unstable_by(|a, b| {
+            if cfg!(target_os = "macos") && self.column == SortColumn::Size && self.mixed {
+                let missing =
+                    |e: &Entry| e.is_dir_like() && by_size.is_none_or(|m| !m.contains_key(&e.name));
+                let order = missing(a.1).cmp(&missing(b.1));
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
             self.compare_sized(a.1, b.1, (a.0.0, b.0.0), (a.0.1, b.0.1), &types)
         });
         keyed.into_iter().map(|(_, e)| e.clone()).collect()
@@ -871,7 +879,7 @@ impl TypeKeys {
 /// name too.
 fn type_cmp(a: &Entry, b: &Entry, types: &TypeKeys) -> Ordering {
     // Same kind of item with the same extension: same text, no lookup.
-    if a.kind == b.kind && a.extension() == b.extension() {
+    if type_id(a) == type_id(b) {
         return Ordering::Equal;
     }
     types.cmp(a, b)
@@ -950,6 +958,8 @@ pub enum SearchColumn {
     Name,
     /// The folder the item is in.
     Location,
+    /// Displayed file type.
+    Type,
     /// Last write time.
     Modified,
     /// Size in bytes.
@@ -960,7 +970,7 @@ impl SearchColumn {
     /// Direction a column starts in when first picked (see [`SortColumn::starts_ascending`]).
     #[must_use]
     pub const fn starts_ascending(self) -> bool {
-        matches!(self, Self::Name | Self::Location)
+        matches!(self, Self::Name | Self::Location | Self::Type)
     }
 
     /// Short stable name, for test selectors.
@@ -969,6 +979,7 @@ impl SearchColumn {
         match self {
             Self::Name => "name",
             Self::Location => "location",
+            Self::Type => "type",
             Self::Modified => "modified",
             Self::Size => "size",
         }
@@ -1036,6 +1047,11 @@ pub fn sort_search_hits(hits: &[Arc<SearchHit>], sort: SearchSort) -> Vec<Arc<Se
             out.sort_by(|a, b| directed(a.entry.modified.cmp(&b.entry.modified)));
         }
         SearchColumn::Size => out.sort_by(|a, b| directed(a.entry.size.cmp(&b.entry.size))),
+        SearchColumn::Type => {
+            let spec = SortSpec::by(SortColumn::Type, sort.ascending, true);
+            let types = TypeKeys::for_entries(&spec, hits.iter().map(|h| &h.entry));
+            out.sort_by(|a, b| directed(types.cmp(&a.entry, &b.entry)));
+        }
         SearchColumn::Location => {
             // Each folder text is built once, not on every comparison.
             let mut keyed: Vec<(String, Arc<SearchHit>)> = out

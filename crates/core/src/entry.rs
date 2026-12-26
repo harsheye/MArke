@@ -24,6 +24,8 @@ pub struct Entry {
     /// Unix `st_mode`, file type bits included, so a file whose permissions are all off still has
     /// one; 0 where there is none (Windows, search results, archives).
     pub mode: u32,
+    /// macOS directory access at listing time. Kernel checks remain authoritative.
+    pub denied: bool,
     /// Windows' sort key for the name, made when first needed ([`Self::collation`]). Whatever
     /// builds an entry under another name starts this afresh.
     pub(crate) collation: OnceLock<Arc<[u8]>>,
@@ -151,6 +153,7 @@ impl Entry {
             created: None,
             attributes,
             mode: 0,
+            denied: false,
             collation: OnceLock::new(),
             shown: None,
         }
@@ -225,6 +228,10 @@ impl Entry {
         meta: &std::fs::Metadata,
         path: impl FnOnce() -> PathBuf,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        let resolved = path();
+        #[cfg(target_os = "macos")]
+        let path = || resolved.clone();
         let attributes = attributes_of(meta);
         let ft = meta.file_type();
         let kind = if ft.is_symlink() {
@@ -241,9 +248,31 @@ impl Entry {
         } else {
             0
         };
-        Self::new(name, kind, size, meta.modified().ok(), attributes)
+        let entry = Self::new(name, kind, size, meta.modified().ok(), attributes)
             .with_created(meta.created().ok())
-            .with_mode(mode_of(meta))
+            .with_mode(mode_of(meta));
+        #[cfg(target_os = "macos")]
+        let entry = entry.with_mac_permissions(&resolved, meta);
+        entry
+    }
+
+    /// Evaluate directory read and traversal rights on the listing worker, never while drawing.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn with_mac_permissions(
+        mut self,
+        path: &std::path::Path,
+        meta: &std::fs::Metadata,
+    ) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        self.mode = mode_of(meta);
+        if self.is_dir_like() {
+            self.denied = std::ffi::CString::new(path.as_os_str().as_bytes()).map_or(true, |p| {
+                // SAFETY: the path is NUL terminated and remains alive throughout access().
+                unsafe { libc::access(p.as_ptr(), libc::R_OK | libc::X_OK) != 0 }
+            });
+        }
+        self
     }
 
     /// Folder, or a link to a folder: something to navigate into.

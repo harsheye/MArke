@@ -1,0 +1,19 @@
+#!/bin/zsh -f
+# Resolve the installed symlink before locating the signed development build.
+app=${0:A:h:h:h}/target/Marke.app
+if (( $# != 1 )) || [[ $1 == -h || $1 == --help ]]; then
+    print 'Usage: marke DIRECTORY'
+    print 'Use marke . to open the current directory.'
+    [[ $# == 1 ]] && exit 0
+    exit 2
+fi
+if [[ ! -d $1 ]]; then
+    print -ru2 -- "marke: not a directory: $1"
+    exit 1
+fi
+if [[ ! -x $app/Contents/MacOS/Marke ]]; then
+    print -ru2 -- "marke: build the app first with ${0:A:h}/build.sh"
+    exit 1
+fi
+# The Open Documents event creates the first window, even on a cold start.
+exec /usr/bin/open -a "$app" "${1:A}" --args --background

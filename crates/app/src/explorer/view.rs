@@ -419,6 +419,7 @@ impl Explorer {
             .on_action(cx.listener(Self::unless_asking(Self::copy_files)))
             .on_action(cx.listener(Self::unless_asking(Self::cut_files)))
             .on_action(cx.listener(Self::unless_asking(Self::paste_files)))
+            .on_action(cx.listener(Self::unless_asking(Self::move_here)))
             .on_action(cx.listener(Self::unless_asking(Self::delete_files)))
             .on_action(cx.listener(Self::unless_asking(Self::delete_permanently)))
             .on_action(cx.listener(Self::unless_asking(Self::undo_file_op)))
@@ -512,7 +513,7 @@ impl Explorer {
             col_w: crate::prefs::Col::ALL.map(|col| {
                 // Search results always show modified and size.
                 let on = match col {
-                    crate::prefs::Col::Modified | crate::prefs::Col::Size => {
+                    crate::prefs::Col::Modified | crate::prefs::Col::Type | crate::prefs::Col::Size => {
                         self.col_shown(col) || self.search.mode
                     }
                     crate::prefs::Col::Created => self.col_shown(col) && !self.search.mode,

@@ -45,21 +45,35 @@ fn rank_signals(
     static FOLDERS: std::sync::OnceLock<(Option<PathBuf>, Vec<PathBuf>)> =
         std::sync::OnceLock::new();
     let (home, system) = FOLDERS.get_or_init(|| {
-        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-        let home = var("USERPROFILE");
-        let mut system: Vec<PathBuf> = [
-            "SystemRoot",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramData",
-        ]
-        .into_iter()
-        .filter_map(var)
-        .collect();
-        if let Some(home) = &home {
-            system.push(home.join("AppData"));
+        #[cfg(target_os = "macos")]
+        {
+            let home = crate::paths::home();
+            let system = vec![
+                home.join("Library"),
+                PathBuf::from("/Library"),
+                PathBuf::from("/System"),
+                PathBuf::from("/Applications"),
+            ];
+            (Some(home), system)
         }
-        (home, system)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+            let home = var("USERPROFILE");
+            let mut system: Vec<PathBuf> = [
+                "SystemRoot",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramData",
+            ]
+            .into_iter()
+            .filter_map(var)
+            .collect();
+            if let Some(home) = &home {
+                system.push(home.join("AppData"));
+            }
+            (home, system)
+        }
     });
     arke_core::rank::RankSignals::new(history, home.as_deref(), system)
 }
@@ -69,8 +83,11 @@ fn rank_signals(
 pub(crate) enum Roots {
     /// Local fixed drives (discovered in the background)
     LocalDrives,
-    /// Explicit roots (tests)
-    #[cfg_attr(not(test), expect(dead_code, reason = "only tests use fixed roots"))]
+    /// Explicit folders on macOS and in tests.
+    #[cfg_attr(
+        not(any(test, target_os = "macos")),
+        expect(dead_code, reason = "only tests use fixed roots")
+    )]
     Fixed(Vec<PathBuf>),
 }
 
@@ -136,6 +153,12 @@ pub(crate) struct GlobalSearch {
     /// Skip build and package cache folders (from settings)
     skip_build_dirs: bool,
     /// Local drives and folders excluded from the index (from settings)
+    mac_folders: Vec<PathBuf>,
+    pub(crate) unavailable_folders: Vec<PathBuf>,
+    mac_bookmarks: std::collections::BTreeMap<PathBuf, String>,
+    mac_ids: std::collections::BTreeMap<PathBuf, String>,
+    pub(crate) revision: u64,
+    local_revision: u64,
     skipped_drives: Vec<PathBuf>,
     excluded: Vec<PathBuf>,
     fs: Arc<dyn Fs>,
@@ -184,6 +207,12 @@ impl GlobalSearch {
                     .read(cx)
                     .settings
                     .search_skip_build_dirs,
+                mac_folders: Vec::new(),
+                unavailable_folders: Vec::new(),
+                mac_bookmarks: Default::default(),
+                mac_ids: Default::default(),
+                revision: 0,
+                local_revision: 0,
                 skipped_drives: SettingsStore::global(cx)
                     .read(cx)
                     .settings
@@ -249,6 +278,59 @@ impl GlobalSearch {
         self.enabled
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn needs_folders(cx: &App) -> bool {
+        Self::global(cx).is_some_and(|g| {
+            let g = g.read(cx);
+            matches!(g.roots, Roots::LocalDrives) && g.mac_folders.is_empty()
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn choose_home(cx: &mut App) {
+        use crate::platform::macos::access;
+        cx.spawn(async move |cx| {
+            let folders = cx
+                .background_executor()
+                .spawn(async move { access::prepare(vec![crate::platform::paths::home()]) })
+                .await;
+            cx.update(|cx| {
+                SettingsStore::global(cx).update(cx, |store, cx| {
+                    store.update(|s| access::configure(s, folders, true), cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn choose_folders(cx: &mut App) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Index folders".into()),
+        });
+        cx.spawn(async move |cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let chosen = cx
+                .background_executor()
+                .spawn(async move { crate::platform::macos::access::prepare(paths) })
+                .await;
+            if chosen.is_empty() {
+                return;
+            }
+            cx.update(|cx| {
+                SettingsStore::global(cx).update(cx, |store, cx| {
+                    store.update(|s| crate::platform::macos::access::include(s, chosen), cx)
+                })
+            });
+        })
+        .detach();
+    }
+
     /// Turn on global search (writes the setting; `sync` then starts it).
     pub(crate) fn enable(cx: &mut App) {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.global_search = true, cx));
@@ -262,26 +344,43 @@ impl GlobalSearch {
         crate::search_history::publish_used(settings.search_history);
         let scope = (
             settings.search_skipped_drives.clone(),
+            #[cfg(target_os = "macos")]
+            crate::platform::macos::access::exclusions(&settings),
+            #[cfg(not(target_os = "macos"))]
             settings.search_excluded.clone(),
         );
-        let want_net = if want {
-            let real = matches!(self.roots, Roots::LocalDrives);
-            let drives = if real {
-                crate::platform::sys::network_drive_roots()
+        let want_net =
+            if want && !(cfg!(target_os = "macos") && matches!(self.roots, Roots::LocalDrives)) {
+                let real = matches!(self.roots, Roots::LocalDrives);
+                let drives = if real {
+                    crate::platform::sys::network_drive_roots()
+                } else {
+                    Vec::new()
+                };
+                // Where a mapped drive points comes from Windows' own record, no network access.
+                one_walk_per_share(settings.searched_network(&drives), |root| {
+                    use arke_core::net::NetProbe as _;
+                    real.then(|| crate::platform::sys::SystemNetProbe.unc(root))
+                        .flatten()
+                })
             } else {
                 Vec::new()
             };
-            // Where a mapped drive points comes from Windows' own record, no network access.
-            one_walk_per_share(settings.searched_network(&drives), |root| {
-                use arke_core::net::NetProbe as _;
-                real.then(|| crate::platform::sys::SystemNetProbe.unc(root))
-                    .flatten()
-            })
-        } else {
-            Vec::new()
-        };
-        let same_drives = skip == self.skip_build_dirs && scope.0 == self.skipped_drives;
+        let folders_changed = cfg!(target_os = "macos")
+            && matches!(self.roots, Roots::LocalDrives)
+            && (self.mac_folders != settings.mac_search_folders
+                || self.mac_bookmarks != settings.mac_folder_bookmarks
+                || self.mac_ids != settings.mac_volume_ids);
+        if folders_changed {
+            self.mac_folders.clone_from(&settings.mac_search_folders);
+            self.mac_bookmarks
+                .clone_from(&settings.mac_folder_bookmarks);
+            self.mac_ids.clone_from(&settings.mac_volume_ids);
+        }
+        let same_drives =
+            !folders_changed && skip == self.skip_build_dirs && scope.0 == self.skipped_drives;
         if same_drives
+            && !cfg!(target_os = "macos")
             && scope.1 != self.excluded
             && let Some(service) = &self.service
         {
@@ -299,7 +398,12 @@ impl GlobalSearch {
                 self.service = None;
                 self.worker = None;
                 self.status = IndexStatus::default();
-                self.start(cx);
+                self.publish_services();
+                self.revision = self.revision.wrapping_add(1);
+                cx.notify();
+                if want {
+                    self.start(cx);
+                }
             }
         }
         self.sync_net(&want_net, cx);
@@ -307,6 +411,7 @@ impl GlobalSearch {
             return;
         }
         self.enabled = want;
+        self.revision = self.revision.wrapping_add(1);
         // Off: dropping the service stops the walk and the watcher.
         self.service = None;
         self.worker = None;
@@ -319,17 +424,41 @@ impl GlobalSearch {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.unavailable_folders.clear();
         let fs = Arc::clone(&self.fs);
         let shell = Arc::clone(&self.shell);
+        #[cfg(target_os = "macos")]
+        let (ids, bookmarks) = (self.mac_ids.clone(), self.mac_bookmarks.clone());
         let roots = self.roots.clone();
         let real = matches!(roots, Roots::LocalDrives);
+        #[cfg(target_os = "macos")]
+        let roots = if real {
+            if self.mac_folders.is_empty() {
+                return;
+            }
+            Roots::Fixed(self.mac_folders.clone())
+        } else {
+            roots
+        };
         let skip_build_dirs = self.skip_build_dirs;
         let skipped_drives = self.skipped_drives.clone();
         let excluded = self.excluded.clone();
+        #[cfg(target_os = "macos")]
+        let excluded = {
+            let mut paths = excluded;
+            // Avoid indexing our own snapshots when a user selects a parent of the cache.
+            if let Some(cache) = self.cache.as_deref().and_then(|p| p.parent())
+                && real
+                && self.mac_folders.iter().any(|r| cache.starts_with(r))
+            {
+                paths.push(cache.to_owned());
+            }
+            paths
+        };
         let cache = self.cache.clone();
         let (changed_tx, changed_rx) = flume::unbounded::<()>();
         let (service_tx, service_rx) =
-            flume::bounded::<(Arc<IndexService>, bool, Option<String>)>(1);
+            flume::bounded::<(Arc<IndexService>, bool, Option<String>, Vec<PathBuf>)>(1);
         crate::explorer::spawn_thread("index-roots", move || {
             // The background service only applies to real drives, not the fake ones in tests.
             let installed = matches!(roots, Roots::LocalDrives)
@@ -342,6 +471,22 @@ impl GlobalSearch {
                 Roots::LocalDrives => local_drives(shell.as_ref()),
             };
             let roots = without_skipped(roots, &skipped_drives);
+            #[cfg(target_os = "macos")]
+            let (roots, unavailable) = if real {
+                use crate::platform::macos::{access, volumes};
+                let _ = volumes::snapshot();
+                roots.into_iter().partition::<Vec<_>, _>(|root| {
+                    volumes::matches(root, ids.get(root))
+                        && bookmarks
+                            .get(root)
+                            .is_none_or(|data| access::restore(root, data))
+                        && std::fs::read_dir(root).is_ok()
+                })
+            } else {
+                (roots, Vec::new())
+            };
+            #[cfg(not(target_os = "macos"))]
+            let unavailable = Vec::new();
             log::info!("global search index roots: {roots:?}");
             // Only real drives are asked about their disks; the fake ones in tests have none.
             let drives = if real {
@@ -366,14 +511,18 @@ impl GlobalSearch {
                 let _ = changed_tx.send(());
             });
             // Receiver already gone (turned off again): the service drops here and stops.
-            let _ = service_tx.send((Arc::new(service), installed, outdated));
+            let _ = service_tx.send((Arc::new(service), installed, outdated, unavailable));
         });
         self.worker = Some(cx.spawn(async move |this, cx| {
-            let Ok((service, installed, outdated)) = service_rx.recv_async().await else {
+            let Ok((service, installed, outdated, unavailable)) = service_rx.recv_async().await
+            else {
                 return;
             };
             let stored = this.update(cx, |this, cx| {
                 this.service = Some(service);
+                this.unavailable_folders = unavailable;
+                this.local_revision = 0;
+                cx.notify();
                 // Only Windows and Linux have the service to offer; elsewhere nothing asks about
                 // it, so the search panel shows no button to install it.
                 this.service_installed =
@@ -600,6 +749,12 @@ impl GlobalSearch {
                 cx.notify();
             }
         }
+        let revision = self.service.as_ref().map_or(0, |s| s.revision());
+        if revision != self.local_revision {
+            self.local_revision = revision;
+            self.revision = self.revision.wrapping_add(1);
+            cx.notify();
+        }
         let status = self.service.as_ref().map_or_default(|s| s.status());
         if status != self.status {
             self.status = status;
@@ -623,6 +778,36 @@ impl GlobalSearch {
         similar: bool,
         cx: &App,
     ) -> Option<Task<Found>> {
+        #[cfg(target_os = "macos")]
+        let spotlight = {
+            let input = query.trim();
+            let explicit = input.strip_prefix("spotlight:");
+            let term = explicit.unwrap_or(input).trim();
+            let plain = term.chars().count() >= 3
+                && term
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+                && !iq::has_filter_syntax(term);
+            (explicit.is_some() || plain).then(|| {
+                let mut excluded = self.excluded.clone();
+                if let Some(cache) = self.cache.as_deref().and_then(|p| p.parent()) {
+                    excluded.push(cache.to_owned());
+                }
+                let scope = crate::platform::macos::spotlight::Scope {
+                    roots: without_skipped(self.mac_folders.clone(), &self.skipped_drives)
+                        .into_iter()
+                        .filter(|p| !self.unavailable_folders.contains(p))
+                        .collect(),
+                    ids: self.mac_ids.clone(),
+                    rules: arke_core::index::BuildRules {
+                        excluded,
+                        skip_build_dirs: self.skip_build_dirs,
+                        ..Default::default()
+                    },
+                };
+                (scope, term.to_owned(), explicit.is_some())
+            })
+        };
         let service = self.service.clone()?;
         let net: Vec<Arc<IndexService>> =
             self.net.iter().filter_map(|n| n.service.clone()).collect();
@@ -634,6 +819,15 @@ impl GlobalSearch {
         let (tx, rx) = flume::bounded(1);
         let flag = Arc::clone(&cancel);
         crate::explorer::spawn_thread("global-search", move || {
+            #[cfg(target_os = "macos")]
+            let mut spotlight = spotlight;
+            #[cfg(target_os = "macos")]
+            if let Some((scope, term, true)) = &mut spotlight {
+                let mut found = Found::default();
+                scope.supplement(term, &mut found, limit, &flag);
+                let _ = tx.send(found);
+                return;
+            }
             if let Some(found) = query_indexes(
                 &Indexes {
                     local: &service,
@@ -645,6 +839,14 @@ impl GlobalSearch {
                 similar,
                 flag.as_ref(),
             ) {
+                #[cfg(target_os = "macos")]
+                let found = {
+                    let mut found = found;
+                    if let Some((scope, term, _)) = &mut spotlight {
+                        scope.supplement(term, &mut found, limit, &flag);
+                    }
+                    found
+                };
                 let _ = tx.send(found);
             }
         });
@@ -722,6 +924,26 @@ impl GlobalSearch {
     pub(crate) fn rebuild(&self) {
         if let Some(service) = &self.service {
             service.rebuild();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mounts_changed(&mut self, cx: &mut Context<Self>) {
+        if self.enabled
+            && self
+                .mac_folders
+                .iter()
+                .any(|p| p.starts_with("/Volumes") || self.mac_ids.contains_key(p))
+        {
+            self.worker = None;
+            self.service = None;
+            self.status = IndexStatus::default();
+            self.publish_services();
+            self.revision = self.revision.wrapping_add(1);
+            cx.notify();
+            self.start(cx);
+        } else {
+            self.drives_changed();
         }
     }
 
@@ -842,13 +1064,61 @@ fn query_indexes(
             names,
             ..iq::Query::parse(query, clock)
         };
-        Some(arke_core::rank::merge(
-            hits, extra, &parsed, &signals, limit,
-        ))
+        let merged = arke_core::rank::merge(hits, extra, &parsed, &signals, limit);
+        #[cfg(target_os = "macos")]
+        let merged = crate::platform::macos::volumes::readable_hits(merged, cancel);
+        Some(merged)
     };
-    let exact = pass(NameMatch::Exact)?;
-    let wanted =
-        (similar || exact.is_empty()) && iq::has_similar(&iq::Query::parse(query, clock).text);
+    let mut exact = pass(NameMatch::Exact)?;
+    let parsed = iq::Query::parse(query, clock);
+    // Plain multiword queries keep ordinary filename matches and add matching
+    // directories even when the terms are separated by several levels.
+    #[cfg(target_os = "macos")]
+    if parsed.folder_context.is_empty()
+        && !parsed.has_filters()
+        && !parsed.fuzzy
+        && parsed.content.is_none()
+        && exact.len() < limit
+        && parsed.text.split_whitespace().count() >= 2
+        && parsed
+            .text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+    {
+        let scoped = format!("folder: {}", parsed.text);
+        if !iq::Query::parse(&scoped, clock).folder_context.is_empty() {
+            let extra = query_indexes(indexes, &scoped, limit, false, cancel)?;
+            let mut seen: std::collections::HashSet<_> =
+                exact.iter().map(|hit| hit.path.clone()).collect();
+            exact.extend(
+                extra
+                    .exact
+                    .into_iter()
+                    .filter(|hit| seen.insert(hit.path.clone()))
+                    .take(limit - exact.len()),
+            );
+        }
+    }
+    if !parsed.folder_context.is_empty() {
+        exact.sort_by_cached_key(|hit| {
+            let leaf = hit
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let dependency = hit
+                .path
+                .components()
+                .any(|part| part.as_os_str() == "node_modules");
+            (
+                !parsed.folder_context.contains(&leaf),
+                dependency,
+                hit.path.components().count(),
+            )
+        });
+    }
+    let wanted = (similar || exact.is_empty()) && iq::has_similar(&parsed.text);
     let similar = if wanted {
         Some(pass(NameMatch::Similar)?)
     } else {
@@ -1447,6 +1717,153 @@ mod tests {
         assert!(
             matches!(DriveTarget::parse(&device), DriveTarget::Volume(v) if v.starts_with(r"\device\")),
             "{device}"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_live {
+    use super::*;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn actual_fsevents_and_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("My Files");
+        let other = base.join("Other");
+        let private = root.join("Excluded");
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(private.join("secret.txt"), "ignored").unwrap();
+        for dir in [
+            "Demo.app",
+            "Family.photoslibrary",
+            ".hidden",
+            "node_modules",
+        ] {
+            fs::create_dir(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("secret.txt"), "ignored").unwrap();
+        }
+        fs::write(other.join("second.pdf"), "two").unwrap();
+        let start = || {
+            let options = local_index_options(
+                vec![root.clone(), other.clone()],
+                vec![],
+                Some(base.join("index.bin")),
+                None,
+                Arc::new(|| true),
+                true,
+                vec![private.clone()],
+            );
+            let (tx, rx) = flume::unbounded();
+            let service =
+                IndexService::start(Arc::new(arke_core::fs::RealFs), options, move || {
+                    let _ = tx.send(());
+                });
+            (service, rx)
+        };
+        let (svc, rx) = start();
+        let check = |svc: &IndexService,
+                     rx: &flume::Receiver<()>,
+                     label: &str,
+                     q: &str,
+                     expected: Option<&std::path::Path>| {
+            let begin = Instant::now();
+            loop {
+                let hits = svc
+                    .search_until(
+                        q,
+                        iq::Clock::default(),
+                        NameMatch::Exact,
+                        20,
+                        false,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                let paths: Vec<_> = hits.iter().map(|h| h.path.as_path()).collect();
+                if svc.status().live && paths == expected.into_iter().collect::<Vec<_>>() {
+                    eprintln!("{label}: {:?}", begin.elapsed());
+                    break;
+                }
+                assert!(
+                    begin.elapsed() < Duration::from_secs(5),
+                    "{label} {:?} {paths:?}",
+                    svc.status()
+                );
+                // Wake up in response to the actual index callback, not a polling timer.
+                rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
+                    panic!("{label} missed callback {:?} {paths:?}", svc.status())
+                });
+            }
+            while rx.try_recv().is_ok() {}
+        };
+        check(
+            &svc,
+            &rx,
+            "initial",
+            "ext:pdf",
+            Some(&other.join("second.pdf")),
+        );
+        check(&svc, &rx, "excluded", "secret", None);
+        let first = root.join("alpha.txt");
+        for dir in [
+            "Demo.app",
+            "Family.photoslibrary",
+            ".hidden",
+            "node_modules",
+            "Excluded",
+        ] {
+            fs::write(root.join(dir).join("secret-live.txt"), "ignored").unwrap();
+        }
+        fs::write(&first, "a").unwrap();
+        check(&svc, &rx, "create", "alpha", Some(&first));
+        fs::write(&first, "123456789").unwrap();
+        check(&svc, &rx, "edit", "ext:txt size:>5b", Some(&first));
+        let next = root.join("Bravo.txt");
+        fs::rename(&first, &next).unwrap();
+        check(&svc, &rx, "rename", "bravo", Some(&next));
+        check(&svc, &rx, "old name", "alpha", None);
+        let lower = root.join("bravo.txt");
+        fs::rename(&next, &lower).unwrap();
+        check(&svc, &rx, "case rename", "bravo", Some(&lower));
+        fs::remove_file(lower).unwrap();
+        check(&svc, &rx, "delete", "bravo", None);
+        let incoming = base.join("Incoming");
+        fs::create_dir_all(incoming.join("Nested")).unwrap();
+        fs::write(incoming.join("Nested/packet.pdf"), "x").unwrap();
+        fs::rename(incoming, root.join("Inbox")).unwrap();
+        check(
+            &svc,
+            &rx,
+            "move in",
+            "packet",
+            Some(&root.join("Inbox/Nested/packet.pdf")),
+        );
+        fs::rename(root.join("Inbox"), root.join("Renamed")).unwrap();
+        check(
+            &svc,
+            &rx,
+            "directory rename",
+            "packet",
+            Some(&root.join("Renamed/Nested/packet.pdf")),
+        );
+        fs::remove_dir_all(root.join("Renamed")).unwrap();
+        check(&svc, &rx, "directory delete", "packet", None);
+        check(&svc, &rx, "live exclusions", "secret", None);
+        drop(svc);
+        assert!(base.join("index.bin").exists());
+        fs::write(root.join("offline.txt"), "new").unwrap();
+        let (svc, rx) = start();
+        check(
+            &svc,
+            &rx,
+            "restart",
+            "offline",
+            Some(&root.join("offline.txt")),
         );
     }
 }

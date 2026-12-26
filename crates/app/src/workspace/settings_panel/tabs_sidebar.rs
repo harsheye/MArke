@@ -126,6 +126,64 @@ pub(super) fn last_tab(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEleme
     )
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn shared(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Folder,
+        t!("settings.mac_shared"),
+        Some(Cow::Borrowed(
+            "Show Shared and your Public folder under This Mac. Your Mac controls who has access.",
+        )),
+        super::rows::two_controls(
+            super::rows::text_button("mac-pin-shared", "Pin folder…", |_, _, cx| pin_shared(cx)),
+            crate::theme::s_8(),
+            switch("mac-shared", p.s.mac_shared, |s| {
+                s.mac_shared = !s.mac_shared
+            }),
+        ),
+    )
+}
+
+/// Other accounts' Public folders and mounted shares are chosen explicitly.
+/// A favorite is only a path, never an access grant or an indexing request.
+#[cfg(target_os = "macos")]
+fn pin_shared(cx: &mut gpui::App) {
+    let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: true,
+        prompt: Some("Pin to Favorites".into()),
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = dialog.await {
+            cx.update(|cx| {
+                super::rows::set(cx, |settings| {
+                    for path in paths {
+                        if !settings.is_pinned(&path, &[]) {
+                            settings.pinned.push(path);
+                        }
+                    }
+                })
+            });
+        }
+    })
+    .detach();
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn external(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Drive,
+        t!("settings.mac_external"),
+        Some(Cow::Borrowed(
+            "Show external disks, disk images and mounted shares in the sidebar.",
+        )),
+        switch("mac-external", p.s.mac_external, |s| {
+            s.mac_external = !s.mac_external
+        }),
+    )
+}
+
 /// Also on the right-click menu of the collapsed sidebar; off by default.
 pub(super) fn sidebar_peek(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     card(
@@ -142,7 +200,9 @@ pub(super) fn sidebar_follow(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> An
     card(
         Icon::Subfolders,
         t!("settings.sidebar_follow"),
-        None,
+        cfg!(target_os = "macos").then_some(Cow::Borrowed(
+            "Turn off to keep folders as you left them. Use the arrows to expand or collapse them.",
+        )),
         switch("sidebar-follow", p.s.sidebar_follow, |st| {
             st.sidebar_follow = !st.sidebar_follow;
         }),

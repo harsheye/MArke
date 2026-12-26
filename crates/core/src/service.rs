@@ -974,6 +974,9 @@ pub(crate) fn describe_io_error(err: &std::io::Error) -> String {
     }
     match err.kind() {
         ErrorKind::NotFound => t!("io.not_found").into_owned(),
+        #[cfg(target_os = "macos")]
+        ErrorKind::PermissionDenied => "Access denied. Check Sharing & Permissions in Finder’s Get Info and Files & Folders in System Settings → Privacy & Security.".into(),
+        #[cfg(not(target_os = "macos"))]
         ErrorKind::PermissionDenied => t!("io.denied").into_owned(),
         ErrorKind::NotADirectory => t!("io.not_dir").into_owned(),
         _ => err.to_string(),

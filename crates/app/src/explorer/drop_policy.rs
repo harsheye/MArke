@@ -449,9 +449,9 @@ pub(crate) struct Keys {
 impl From<gpui::Modifiers> for Keys {
     fn from(modifiers: gpui::Modifiers) -> Self {
         Self {
-            ctrl: modifiers.control,
-            shift: modifiers.shift,
-            alt: modifiers.alt,
+            ctrl: modifiers.control || (cfg!(target_os = "macos") && modifiers.alt),
+            shift: modifiers.shift && !(cfg!(target_os = "macos") && modifiers.alt),
+            alt: !cfg!(target_os = "macos") && modifiers.alt,
         }
     }
 }

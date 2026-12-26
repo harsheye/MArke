@@ -595,13 +595,20 @@ impl Workspace {
                     || self.welcome_open()
             })
             .map(|(title, _)| title);
+        let app = crate::APP_NAME;
+        #[cfg(target_os = "macos")]
+        let app = if crate::platform::macos::access::root() {
+            "Marke [ROOT]"
+        } else {
+            app
+        };
         if let Some(page) = page {
-            return format!("{page} - Arke");
+            return format!("{page} - {app}");
         }
         let explorer = view.read(cx);
         match explorer.display_path() {
-            Some(_) => format!("{} - Arke", explorer.tab_title()),
-            None => "Arke".into(),
+            Some(_) => format!("{} - {app}", explorer.tab_title()),
+            None => app.into(),
         }
     }
 

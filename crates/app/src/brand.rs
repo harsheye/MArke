@@ -9,6 +9,7 @@ use gpui::{AnyElement, Image, ImageFormat, IntoElement, ParentElement, Styled, d
 
 use crate::theme;
 
+#[cfg(not(target_os = "macos"))]
 static SMALL: LazyLock<Arc<Image>> =
     LazyLock::new(|| png(include_bytes!("../assets/brand/arke-32.png")));
 static LARGE: LazyLock<Arc<Image>> =
@@ -21,6 +22,9 @@ fn png(bytes: &'static [u8]) -> Arc<Image> {
 /// Sidebar mark: 16 px, centered on the sidebar's icon column (the Home row and the tree icons
 /// below it), with a little more room before the back button than between the nav buttons.
 pub(crate) fn sidebar_mark() -> impl IntoElement {
+    #[cfg(target_os = "macos")]
+    return div().flex_none().w(gpui::px(72.));
+    #[cfg(not(target_os = "macos"))]
     div()
         .flex_none()
         .ml(theme::s_4())

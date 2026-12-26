@@ -17,6 +17,24 @@ use crate::settings::{NavScope, Settings, SettingsStore};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 
+#[cfg(target_os = "macos")]
+pub(super) fn disk_access(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Drive,
+        t!("settings.mac_disk_access"),
+        Some(Cow::Borrowed(
+            "Optional. For individual folders, use Settings → Search → Indexed folders. Full Disk Access also exposes private app data. Add Marke in System Settings and restart it.",
+        )),
+        text_button(
+            "mac-open-disk-access",
+            "Open System Settings…",
+            |_, _, _| {
+                crate::platform::macos::access::open_settings();
+            },
+        ),
+    )
+}
+
 /// A row with a switch for one on/off setting.
 macro_rules! on_off_row {
     ($name:ident, $icon:expr, $title:expr, $desc:expr, $id:literal, $field:ident) => {
@@ -320,6 +338,7 @@ pub(super) const SWITCH_PLACEHOLDER: &str = "Switch|{file}";
 
 /// What the external preview program is sent when the selection moves while its preview is open
 /// (a line for the pipe above; empty: nothing).
+#[cfg(not(target_os = "macos"))]
 pub(super) fn external_preview_switch(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let input = &p.panel.switch_input;
     let focused = input.focus_handle(cx).is_focused(p.window);

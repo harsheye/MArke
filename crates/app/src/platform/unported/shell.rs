@@ -1,42 +1,174 @@
-//! [`Shell`] where Arke isn't ported: no places, system menus, icons or clipboard, and every
-//! action the user asks for fails as unsupported. What the trait answers by default (most of
-//! it: nothing found, or unsupported) stays as it is.
+//! Shell fallbacks and adapters for the incrementally ported macOS backend.
 
+#[cfg(target_os = "macos")]
+use crate::platform::macos;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(not(target_os = "macos"))]
+use std::time::UNIX_EPOCH;
 
 use crate::shell::{
     ClipboardFiles, FileOp, OpOutcome, OpProgress, Place, SettledOp, Shell, ShellError, ShellMenu,
     Undo, WindowRef,
 };
 
-/// The operating system's shell, where Arke has none yet.
+/// The operating system's shell.
 #[derive(Default)]
 pub(crate) struct SystemShell;
 
 impl Shell for SystemShell {
+    #[cfg(target_os = "macos")]
+    fn recycle_bin(&self, found: &mut dyn FnMut(Vec<crate::shell::RecycledItem>) -> bool) -> Result<(), ShellError> {
+        macos::trash::list(found)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recycle_restore(&self, _: &[crate::shell::RecycledItem], _: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
+        // Finder owns original locations. An empty parent must never be used as a relative path.
+        Err(ShellError::Unsupported)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn choose_app(&self, path: &Path, _: Option<WindowRef>) -> Result<(), ShellError> {
+        macos::open::dispatch(path, None, false, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn type_apps(&self, path: &Path, _: u32) -> Vec<crate::shell::TypeApp> {
+        macos::open::apps(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
+        if !Path::new(id).is_dir() { return Ok(false); }
+        macos::open::dispatch(path, Some(Path::new(id)), false, false)?;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load_places(&self) -> Vec<Place> {
+        macos::places()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn load_places(&self) -> Vec<Place> {
         Vec::new()
     }
 
+    #[cfg(target_os = "macos")]
+    fn open(&self, _path: &Path, _sort: Option<arke_core::SortSpec>) -> Result<(), ShellError> {
+        macos::open(_path, false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn open(&self, _path: &Path, _sort: Option<arke_core::SortSpec>) -> Result<(), ShellError> {
         Err(ShellError::Unsupported)
     }
 
     /// Environment variables aren't expanded here: the text stays as written.
+    #[cfg(target_os = "macos")]
+    fn expand_env(&self, input: &str) -> String {
+        macos::expand(input)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn expand_env(&self, input: &str) -> String {
         input.to_owned()
     }
 
+    #[cfg(target_os = "macos")]
+    fn format_time(&self, time: SystemTime) -> String {
+        chrono::DateTime::<chrono::Local>::from(time)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn format_time(&self, time: SystemTime) -> String {
         utc_text(time)
     }
 
+    #[cfg(target_os = "macos")]
+    fn file_op(&self, op: &FileOp, _owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
+        macos::operations::run(op, &Arc::default()).0
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_op_undoable(
+        &self,
+        op: &FileOp,
+        _owner: Option<WindowRef>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        macos::operations::run(op, &Arc::default())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_op_tracked(
+        &self,
+        op: &FileOp,
+        _owner: Option<WindowRef>,
+        progress: &Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        macos::operations::run(op, progress)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_op_settled(
+        &self,
+        op: &SettledOp,
+        _owner: Option<WindowRef>,
+        progress: &Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        macos::operations::run_settled(op, progress)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn undo(&self, undo: &Undo, _owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
+        macos::operations::undo(undo, &Arc::default())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn undo_tracked(
+        &self,
+        undo: &Undo,
+        _owner: Option<WindowRef>,
+        progress: &Arc<OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        macos::operations::undo(undo, progress)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_clipboard_files(&self, _files: &ClipboardFiles) -> Result<u32, ShellError> {
+        macos::clipboard::write(_files)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clipboard_files(&self) -> Result<Option<(ClipboardFiles, u32)>, ShellError> {
+        macos::clipboard::read()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_clipboard_if(&self, _seq: u32) {
+        macos::clipboard::clear(_seq)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clipboard_seq(&self) -> u32 {
+        macos::clipboard::seq()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clipboard_has_files(&self) -> bool {
+        macos::clipboard::has_files()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn file_op(&self, _op: &FileOp, _owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
         Err(ShellError::Unsupported)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn file_op_settled(
         &self,
         _op: &SettledOp,
@@ -46,36 +178,110 @@ impl Shell for SystemShell {
         (Err(ShellError::Unsupported), None)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn set_clipboard_files(&self, _files: &ClipboardFiles) -> Result<u32, ShellError> {
         Err(ShellError::Unsupported)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn clipboard_files(&self) -> Result<Option<(ClipboardFiles, u32)>, ShellError> {
         Ok(None)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn clear_clipboard_if(&self, _seq: u32) {}
 
+    #[cfg(not(target_os = "macos"))]
     fn clipboard_seq(&self) -> u32 {
         0
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn clipboard_has_files(&self) -> bool {
         false
     }
 
-    /// Not told here, so no path counts as a local disk (the cautious answer).
+    #[cfg(target_os = "macos")]
+    fn is_ejectable(&self, root: &Path) -> bool {
+        macos::volumes::ejectable(root)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn eject_drive(&self, root: &Path) -> Result<(), ShellError> {
+        macos::volumes::eject(root)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_local_disk(&self, path: &Path) -> bool {
+        macos::volumes::volume(path).is_some_and(|v| !v.remote)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_fixed_disk(&self, path: &Path) -> bool {
+        macos::volumes::volume(path).is_some_and(|v| !v.remote && v.internal)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn disk_spaces(&self, roots: &[PathBuf]) -> Vec<(PathBuf, (u64, u64))> {
+        roots
+            .iter()
+            .filter_map(|r| Some((r.clone(), macos::volumes::volume(r)?.space?)))
+            .collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn is_local_disk(&self, _path: &Path) -> bool {
         false
     }
 
     /// Not told here, so no path counts as a fixed disk (the cautious answer).
+    #[cfg(not(target_os = "macos"))]
     fn is_fixed_disk(&self, _path: &Path) -> bool {
         false
     }
 
+    #[cfg(target_os = "macos")]
+    fn video_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        Ok(macos::quicklook::thumbnail(path, max_side))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pdf_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        Ok(macos::quicklook::thumbnail(path, max_side).or_else(|| {
+            macos::quicklook::pdf(path, 0, (max_side, max_side)).map(|page| page.image)
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_pdf(
+        &self,
+        path: &Path,
+        page: u32,
+        max: (u32, u32),
+    ) -> Result<crate::shell::PdfRender, ShellError> {
+        macos::quicklook::pdf(path, page, max).ok_or(ShellError::Unsupported)
+    }
+
     fn file_icon(&self, _path: &Path, _size: u32) -> Option<arke_core::thumbs::Thumbnail> {
         None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shell_menu_prefetch(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_shell_menu(&self, _: &[(PathBuf, bool)], _: bool) -> bool {
+        false
     }
 
     fn shell_menu(
@@ -99,10 +305,21 @@ impl Shell for SystemShell {
 
     fn release_shell_menu(&self, _session: u64) {}
 
+    #[cfg(target_os = "macos")]
+    fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError> {
+        macos::clipboard::text(text)
+    }
+    #[cfg(not(target_os = "macos"))]
     fn set_clipboard_text(&self, _text: &str) -> Result<(), ShellError> {
         Err(ShellError::Unsupported)
     }
 
+    #[cfg(target_os = "macos")]
+    fn reveal_in_explorer(&self, _path: &Path, _select: bool) -> Result<(), ShellError> {
+        macos::open(_path, _select)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn reveal_in_explorer(&self, _path: &Path, _select: bool) -> Result<(), ShellError> {
         Err(ShellError::Unsupported)
     }
@@ -115,6 +332,7 @@ impl Shell for SystemShell {
 
 /// `time` as `YYYY-MM-DD HH:MM` in UTC (the local time zone isn't read here, as in
 /// `sys::clock`); empty before 1970.
+#[cfg(not(target_os = "macos"))]
 fn utc_text(time: SystemTime) -> String {
     let Some(secs) = time
         .duration_since(UNIX_EPOCH)

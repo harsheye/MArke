@@ -155,7 +155,7 @@ pub(crate) fn bring_to_front(window: &gpui::Window, explorer_thread: Option<u32>
     // Linux: GPUI raises its own windows, with the activation token the request came with
     // (`platform::sys::apply_activation_token`): xdg-activation on Wayland, `_NET_ACTIVE_WINDOW`
     // on X11, which also bring a minimized window back.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !window.is_window_active() {
         window.activate_window();
     }
@@ -178,6 +178,26 @@ pub(crate) fn open_explorer(
 ) -> bool {
     let asked = path.map(Asked::folder);
     open_explorer_window(cx, services, asked, bench, started_at, None).is_some()
+}
+
+/// Open an explicit new window in the running Mac application. Defer until
+/// the originating menu or workspace has released its GPUI update borrow.
+pub(crate) fn new_window(path: Option<PathBuf>, services: &Services, cx: &mut App) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let services = services.clone();
+        cx.defer(move |cx| {
+            let now = Instant::now();
+            if !open_in_front(cx, &services, path, None, now, now) {
+                log::warn!("Could not open a new window");
+            }
+        });
+    }
+    #[cfg(any(not(target_os = "macos"), test))]
+    {
+        let _ = (services, cx);
+        crate::instance::open_new_window(path);
+    }
 }
 
 /// Opens a window (at `path`, or where the settings say) and brings it to the front. `received`:
@@ -471,8 +491,10 @@ fn open_workspace_window(
             // The title bar is drawn by us (the frame's top bar); the system keeps only the border
             // and snap layouts.
             titlebar: Some(TitlebarOptions {
-                title: Some("Arke".into()),
+                title: Some(crate::APP_NAME.into()),
                 appears_transparent: true,
+                #[cfg(target_os = "macos")]
+                traffic_light_position: Some(gpui::point(gpui::px(13.), gpui::px(16.))),
                 ..Default::default()
             }),
             window_decorations: Some(crate::chrome::DECORATIONS),

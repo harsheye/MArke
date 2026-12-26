@@ -854,11 +854,12 @@ pub(crate) struct ColumnViewWidths {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FolderOrder {
     /// Before files, as in File Explorer: first when ascending, last when descending.
-    #[default]
+    #[cfg_attr(not(target_os = "macos"), default)]
     First,
     /// Always first: on top in both directions (#499).
     AlwaysFirst,
     /// Mixed with files.
+    #[cfg_attr(target_os = "macos", default)]
     Mixed,
 }
 
@@ -1041,6 +1042,22 @@ pub(crate) struct Settings {
     pub(crate) search_network_auto: bool,
     /// Auto-added network locations the user removed.
     pub(crate) search_network_excluded: Vec<PathBuf>,
+    /// On macOS only explicitly chosen folders are indexed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) mac_search_folders: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) mac_volume_ids: std::collections::BTreeMap<PathBuf, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) mac_folder_bookmarks: std::collections::BTreeMap<PathBuf, String>,
+    pub(crate) mac_user_files: bool,
+    pub(crate) mac_sort_migrated: bool,
+    pub(crate) mac_quick_enabled: bool,
+    pub(crate) mac_quick_key: String,
+    pub(crate) mac_quick_files: bool,
+    pub(crate) mac_quick_folders: bool,
+    pub(crate) mac_quick_volumes: bool,
+    pub(crate) mac_shared: bool,
+    pub(crate) mac_external: bool,
     /// Local drives global search does not index (`D:\`).
     pub(crate) search_skipped_drives: Vec<PathBuf>,
     /// Folders global search does not index. The folder itself is still found, its contents are not.
@@ -1378,7 +1395,7 @@ impl Default for Settings {
             pinned: Vec::new(),
             favorites: None,
             quick_access_seen: None,
-            recycle_pinned: true,
+            recycle_pinned: !cfg!(target_os = "macos"),
             recent: Vec::new(),
             tab_layout: TabLayout::default(),
             tab_strip_place: TabStripPlace::default(),
@@ -1395,6 +1412,18 @@ impl Default for Settings {
             search_network: Vec::new(),
             search_network_auto: true,
             search_network_excluded: Vec::new(),
+            mac_search_folders: Vec::new(),
+            mac_volume_ids: Default::default(),
+            mac_folder_bookmarks: Default::default(),
+            mac_user_files: false,
+            mac_sort_migrated: false,
+            mac_quick_enabled: true,
+            mac_quick_key: "⌃⌥Space".into(),
+            mac_quick_files: true,
+            mac_quick_folders: true,
+            mac_quick_volumes: true,
+            mac_shared: true,
+            mac_external: true,
             search_skipped_drives: Vec::new(),
             search_excluded: Vec::new(),
             search_skip_build_dirs: false,
@@ -1695,7 +1724,7 @@ impl Settings {
             Some(list) => list.clone(),
             None => places
                 .iter()
-                .filter(|p| matches!(p.kind, PlaceKind::Folder(kf) if kf != KnownFolder::Profile))
+                .filter(|p| matches!(p.kind, PlaceKind::Folder(kf) if !matches!(kf, KnownFolder::Profile | KnownFolder::Shared)))
                 .map(|p| p.path.clone())
                 .take(FAVORITES_MAX)
                 .collect(),
@@ -2062,7 +2091,28 @@ impl SettingsStore {
                 .name("settings-load".into())
                 .spawn(move || {
                     // No file (first run) still has to report "loaded" with defaults, otherwise nothing is saved until the next launch.
-                    let _ = tx.send(read_at_start(&path));
+                    let result = read_at_start(&path);
+                    #[cfg(target_os = "macos")]
+                    let result = {
+                        use crate::platform::macos::access;
+                        let (mut settings, first) = result;
+                        let paths = access::pending();
+                        if !paths.is_empty() {
+                            access::configure(
+                                &mut settings,
+                                access::prepare(paths),
+                                access::pending_home(),
+                            );
+                            match save(&path, &settings) {
+                                Ok(()) => access::saved(),
+                                Err(err) => {
+                                    log::warn!("Folder setup will retry next launch: {err}")
+                                }
+                            }
+                        }
+                        (settings, first)
+                    };
+                    let _ = tx.send(result);
                 });
             if spawned.is_ok() {
                 // Wait briefly. The UI thread does not touch the file, it only waits for the background result.
@@ -2140,6 +2190,13 @@ impl SettingsStore {
         self.loaded = true;
         self.last_session_folder = loaded.recent.first().cloned();
         let file = loaded.clone();
+        #[cfg(target_os = "macos")]
+        if !loaded.mac_sort_migrated {
+            if loaded.folders == FolderOrder::First {
+                loaded.folders = FolderOrder::Mixed;
+            }
+            loaded.mac_sort_migrated = true;
+        }
         // What this start found out about RedirectionGuard, written like any change.
         loaded.redirection_guard_by_policy =
             crate::platform::sys::remembered_redirection_policy(loaded.redirection_guard_by_policy);
@@ -2657,6 +2714,13 @@ impl Settings {
 
     /// Whether the place at `path` (a drive, a folder of This PC) was taken off the sidebar.
     pub(crate) fn is_place_hidden(&self, path: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        if (!self.mac_shared
+            && (path == Path::new("/Users/Shared") || path == crate::paths::home().join("Public")))
+            || (!self.mac_external && path.starts_with("/Volumes"))
+        {
+            return true;
+        }
         self.hidden_places
             .iter()
             .any(|p| arke_core::path::same(p, path))
@@ -3729,6 +3793,83 @@ mod tests {
         );
         std::fs::write(&path, br#"{"material":"solid","backdrop":"vibrant"}"#).unwrap();
         assert_eq!(load(&path).unwrap().material, Material::Solid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_live_folder_access_survives_restart() {
+        use crate::platform::macos::access;
+        // A fresh process cannot reuse the picker or in-memory Foundation state.
+        const RESTORE: &str = "ARKE_TEST_RESTORE_FOLDER_SETTINGS";
+        if let Some(file) = std::env::var_os(RESTORE) {
+            let (s, first) = read_at_start(Path::new(&file));
+            assert!(!first && s.global_search);
+            assert_eq!(s.mac_search_folders.len(), 1);
+            let root = &s.mac_search_folders[0];
+            assert!(access::restore(root, &s.mac_folder_bookmarks[root]));
+            assert!(
+                std::fs::read_dir(root)
+                    .unwrap()
+                    .any(|entry| { entry.unwrap().file_name() == "résumés" })
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().canonicalize().unwrap().join("A folder");
+        let child = parent.join("résumés");
+        std::fs::create_dir_all(&child).unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut s = Settings::default();
+        access::include(
+            &mut s,
+            access::prepare(vec![child.clone(), parent.clone(), child]),
+        );
+        assert!(s.global_search);
+        assert_eq!(s.mac_search_folders, vec![parent.clone()]);
+        assert_eq!(s.mac_folder_bookmarks.len(), 1);
+        save(&path, &s).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "settings::tests::mac_live_folder_access_survives_restart",
+            ])
+            .env(RESTORE, &path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        let (restored, first) = read_at_start(&path);
+        assert!(!first);
+        let data = &restored.mac_folder_bookmarks[&parent];
+        assert!(access::restore(&parent, data));
+        assert!(!access::restore(&parent, "bad data"));
+        let moved = parent.with_file_name("Moved");
+        std::fs::rename(&parent, &moved).unwrap();
+        assert!(!access::restore(&parent, data));
+        assert!(access::restore(&moved, data));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_theme_survives_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let mut settings = Settings {
+            theme: ThemeMode::Dark,
+            ..Settings::default()
+        };
+        settings
+            .mac_search_folders
+            .push(PathBuf::from("/Users/test/My Documents"));
+        settings.toggle_pin(Path::new("/Users/test/My Documents"), &[]);
+        save(&path, &settings).unwrap();
+        let (restored, first_run) = read_at_start(&path);
+        assert!(!first_run);
+        assert_eq!(restored.theme, ThemeMode::Dark);
+        assert_eq!(restored.mac_search_folders, settings.mac_search_folders);
+        assert_eq!(restored.pinned, settings.pinned);
     }
 
     #[test]

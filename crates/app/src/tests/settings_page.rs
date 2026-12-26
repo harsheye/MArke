@@ -1084,3 +1084,44 @@ fn the_drag_default_dropdown_shows_and_changes_the_setting(cx: &mut TestAppConte
         "Enter closes the list"
     );
 }
+
+#[cfg(marke_intents)]
+#[gpui::test]
+fn mac_quick_search_controls(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir("/demo", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, "/demo");
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.global_search = true, cx));
+    });
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.search"));
+    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        let bounds = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, "mac-quick-files");
+    assert!(!settings(cx).mac_quick_files);
+    click(cx, "mac-quick-folders");
+    assert!(!settings(cx).mac_quick_folders && settings(cx).mac_quick_files);
+    click(cx, "mac-quick-volumes");
+    assert!(!settings(cx).mac_quick_volumes);
+    click(cx, "mac-quick-enabled");
+    assert!(!settings(cx).mac_quick_enabled && settings(cx).global_search);
+}
+
+#[cfg(marke_intents)]
+#[gpui::test]
+fn mac_login_switch_on_general_page(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir("/demo", vec![]);
+    let (_ws, cx) = setup_workspace(cx, fs, "/demo");
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mac-login").is_some());
+    assert!(cx.debug_bounds("autostart").is_none());
+}

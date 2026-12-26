@@ -74,8 +74,21 @@ pub(crate) fn sort_hits(
     hits: &[Arc<SearchHit>],
     similar: usize,
     sort: SearchSort,
+    sizes: &super::sizes::FolderSizes,
+    root: &std::path::Path,
 ) -> Vec<Arc<SearchHit>> {
     let split = hits.len().saturating_sub(similar);
+    if sort.column == arke_core::SearchColumn::Size {
+        let mut out = hits.to_vec();
+        for section in [0..split, split..hits.len()] {
+            out[section].sort_by_cached_key(|hit| {
+                let bytes = sizes.search_bytes(root, hit);
+                let value = bytes.unwrap_or_default();
+                (bytes.is_none(), if sort.ascending { value } else { !value })
+            });
+        }
+        return out;
+    }
     let mut out = arke_core::sort_search_hits(&hits[..split], sort);
     out.extend(arke_core::sort_search_hits(&hits[split..], sort));
     out
@@ -115,6 +128,7 @@ enum Landing {
 pub(super) struct Similar {
     /// Opened for this query text; another text closes it.
     open: Option<String>,
+    collapsed: Option<String>,
     /// Nothing in the subfolders matched this query text as typed, so the walk lists similar
     /// names instead (#396).
     fallback: Option<String>,
@@ -126,6 +140,7 @@ impl Similar {
     pub(super) const fn new() -> Self {
         Self {
             open: None,
+            collapsed: None,
             fallback: None,
             focus: false,
         }
@@ -135,6 +150,7 @@ impl Similar {
     pub(super) fn close(&mut self) {
         self.open = None;
         self.fallback = None;
+        self.collapsed = None;
     }
 
     /// The keyboard cursor left the row.
@@ -153,6 +169,9 @@ impl Explorer {
     /// Whether the user opened similar results for the query typed.
     pub(super) fn similar_opened(&self) -> bool {
         self.similar.open.as_deref() == Some(self.query.as_str())
+            || (self.similar.collapsed.as_deref() != Some(self.query.as_str())
+                && self.query.contains("fuzzy:")
+                && iq::Query::parse(&self.query, iq::Clock::default()).fuzzy)
     }
 
     /// How the subfolder search matches names now: as typed, or fuzzily once similar results
@@ -412,6 +431,7 @@ impl Explorer {
             }
             Some((_, SimilarRow::Open)) => {
                 self.similar.open = None;
+                self.similar.collapsed = Some(self.query.clone());
                 if self.search.mode {
                     self.drop_similar_hits();
                 } else {

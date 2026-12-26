@@ -1,6 +1,6 @@
 //! Folder sizes (the Size column and selection totals).
 //!
-//! - Computed one by one on a background thread at lowest CPU and I/O priority, only after the
+//! - Computed with up to two workers on macOS, otherwise one at a time on a background thread at lowest CPU and I/O priority, only after the
 //!   listing completes and only on local disks (network locations are skipped, like thumbnails).
 //!   Canceled when the folder changes. At most [`WALKS_AT_ONCE`] walks run at a time across all
 //!   windows and tabs.
@@ -63,6 +63,7 @@ const CACHE_MAX: usize = 100_000;
 #[derive(Clone, Copy, Debug)]
 struct Known {
     bytes: u64,
+    partial: bool,
     /// The folder's modified time when computed, as its parent lists it.
     modified: Option<SystemTime>,
     at: Instant,
@@ -123,7 +124,7 @@ impl SharedSizes {
             .map(|k| k.bytes)
     }
 
-    fn put(&self, path: PathBuf, bytes: u64, modified: Option<SystemTime>) {
+    fn put(&self, path: PathBuf, bytes: u64, modified: Option<SystemTime>, partial: bool) {
         let mut known = self.known.lock();
         if known.len() >= CACHE_MAX && !known.contains_key(&path) {
             known.retain(|_, k| k.at.elapsed() < REUSE_FOR);
@@ -135,6 +136,7 @@ impl SharedSizes {
             path,
             Known {
                 bytes,
+                partial,
                 modified,
                 at: Instant::now(),
                 outdated: false,
@@ -188,11 +190,12 @@ impl SharedSizes {
             return Some(bytes);
         }
         let slot = self.walk_slot(cancel)?;
-        let size = arke_core::dirsize::dir_size_tree(fs, path, SEED_DEPTH, cancel, &mut |sub| {
-            self.put(sub.path, sub.size.bytes, sub.modified);
-        })?;
+        let size =
+            arke_core::dirsize::display_size_tree(fs, path, SEED_DEPTH, cancel, &mut |sub| {
+                self.put(sub.path, sub.size.bytes, sub.modified, sub.size.partial);
+            })?;
         drop(slot);
-        self.put(path.to_path_buf(), size.bytes, modified);
+        self.put(path.to_path_buf(), size.bytes, modified, size.partial);
         Some(size.bytes)
     }
 
@@ -391,6 +394,8 @@ pub(crate) struct FolderSizes {
     sizes: Arc<HashMap<Arc<str>, u64>>,
     /// Handed to the worker, not computed yet
     pending: HashSet<Arc<str>>,
+    /// Rows with unreadable descendants.
+    partial: HashSet<Arc<str>>,
     /// Not handed to the worker yet: off screen, not selected, not sorting by size
     waiting: HashMap<Arc<str>, Option<SystemTime>>,
     /// The worker's queue for `dir`
@@ -420,8 +425,8 @@ struct SizeQueue {
     /// Take sizes another tab computed meanwhile (not after F5)
     reuse: bool,
     cancel: AtomicBool,
-    /// The queue, and whether a thread is working on it.
-    todo: Mutex<(Todo, bool)>,
+    /// Pending folders and the number of active consumers.
+    todo: Mutex<(Todo, usize)>,
 }
 
 type Todo = VecDeque<(Arc<str>, Option<SystemTime>)>;
@@ -463,7 +468,7 @@ impl Drop for SizeWorker {
         let lost: Vec<Arc<str>> = {
             let mut todo = self.queue.todo.lock();
             // No thread works on the queue anymore: the next request starts one.
-            todo.1 = false;
+            todo.1 -= 1;
             match self.current.take() {
                 Some(name) if self.started => vec![name],
                 current => current
@@ -484,6 +489,17 @@ impl Drop for SizeWorker {
 }
 
 impl FolderSizes {
+    pub(super) fn search_bytes(&self, root: &Path, hit: &arke_core::SearchHit) -> Option<u64> {
+        if hit.entry.is_dir_like() {
+            return self
+                .shared
+                .as_ref()?
+                .get(&root.join(&*hit.rel))
+                .map(|size| size.bytes);
+        }
+        Some(hit.entry.size)
+    }
+
     fn stop(&mut self) {
         if let Some(queue) = self.queue.take() {
             queue.cancel.store(true, Ordering::Relaxed);
@@ -502,6 +518,7 @@ impl FolderSizes {
         self.dir = None;
         self.stale = false;
         self.pending.clear();
+        self.partial.clear();
         self.waiting.clear();
         self.seen.clear();
         self.tree_checked = None;
@@ -621,10 +638,11 @@ impl Explorer {
         if !self.media.update(cx, |m, _| m.media_allowed(&path)) {
             return;
         }
+        let home = cfg!(target_os = "macos") && path == crate::paths::home();
         let dirs: Subfolders = model
             .entries
             .iter()
-            .filter(|e| e.kind == EntryKind::Dir)
+            .filter(|e| e.kind == EntryKind::Dir && !e.denied && (!home || personal_item(&e.name)))
             .map(|e| (Arc::clone(&e.name), e.modified))
             .collect();
         self.folder_sizes.checked_version = model.version;
@@ -636,9 +654,13 @@ impl Explorer {
         self.folder_sizes.outdated_seen = shared.outdated_rev.load(Ordering::Relaxed);
         let mut sizes = HashMap::new();
         let mut waiting = HashMap::new();
+        self.folder_sizes.partial.clear();
         for (name, modified) in &dirs {
             let known = shared.get(&path.join(&**name));
             if let Some(known) = known {
+                if known.partial {
+                    self.folder_sizes.partial.insert(Arc::clone(name));
+                }
                 sizes.insert(Arc::clone(name), known.bytes);
             }
             if !(reuse && known.is_some_and(|k| k.reusable(*modified))) {
@@ -671,7 +693,13 @@ impl Explorer {
         if self.folder_sizes.waiting.is_empty() {
             return;
         }
-        let names: Vec<Arc<str>> = if self.sort.uses(arke_core::SortColumn::Size) {
+        let personal = cfg!(target_os = "macos")
+            && self.folder_sizes.dir.as_deref() == Some(crate::paths::home().as_path())
+            && crate::settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .mac_user_files;
+        let names: Vec<Arc<str>> = if personal || self.sort.uses(arke_core::SortColumn::Size) {
             // In the list's order (the worker takes one at a time): a map's order was random, so
             // a slow folder could come first and hold up the rest at random.
             let in_list: Vec<Arc<str>> = self.model.as_ref().map_or_default(|m| {
@@ -770,10 +798,26 @@ impl Explorer {
         let start = {
             let mut guard = queue.todo.lock();
             guard.0.extend(todo);
-            !std::mem::replace(&mut guard.1, true)
+            // Give small system folders a chance to appear before the two
+            // largest trees occupy both workers for the rest of the scan.
+            #[cfg(target_os = "macos")]
+            if queue.dir == Path::new("/") {
+                guard
+                    .0
+                    .make_contiguous()
+                    .sort_by_key(|(name, _)| matches!(name.as_ref(), "System" | "Users"));
+            }
+            let limit = if cfg!(target_os = "macos") {
+                WALKS_AT_ONCE
+            } else {
+                1
+            };
+            let start = guard.0.len().min(limit.saturating_sub(guard.1));
+            guard.1 += start;
+            start
         };
-        if start {
-            self.start_size_worker(queue, cx);
+        for _ in 0..start {
+            self.start_size_worker(queue.clone(), cx);
         }
     }
 
@@ -787,10 +831,11 @@ impl Explorer {
             return;
         }
         self.folder_sizes.checked_version = model.version;
+        let home = cfg!(target_os = "macos") && model.path == crate::paths::home();
         let changed: Subfolders = model
             .entries
             .iter()
-            .filter(|e| e.kind == EntryKind::Dir)
+            .filter(|e| e.kind == EntryKind::Dir && !e.denied && (!home || personal_item(&e.name)))
             .filter(|e| self.folder_sizes.seen.get(&e.name) != Some(&e.modified))
             .map(|e| (Arc::clone(&e.name), e.modified))
             .collect();
@@ -890,7 +935,12 @@ impl Explorer {
     /// folder, otherwise one by one by walking. Quits when the queue is empty.
     fn start_size_worker(&self, queue: Arc<SizeQueue>, cx: &mut App) {
         let fs = Arc::clone(&self.services.fs);
-        let index = crate::global_search::GlobalSearch::local_service(cx);
+        // The journal index stores logical lengths, not APFS allocations.
+        let index = if cfg!(target_os = "macos") {
+            None
+        } else {
+            crate::global_search::GlobalSearch::local_service(cx)
+        };
         let shared = shared(cx);
         // Made out here so that a thread that can't start reports its folders too.
         let mut worker = SizeWorker {
@@ -923,7 +973,7 @@ impl Explorer {
                     let mut guard = queue.todo.lock();
                     let next = guard.0.pop_front();
                     if next.is_none() {
-                        guard.1 = false;
+                        guard.1 -= 1;
                     }
                     next
                 };
@@ -938,7 +988,7 @@ impl Explorer {
                 worker.current = Some(Arc::clone(&name));
                 let full = path.join(&*name);
                 if let Some(&bytes) = indexed.get(&name.to_lowercase()) {
-                    shared.put(full, bytes, modified);
+                    shared.put(full, bytes, modified, false);
                     worker.current = None;
                     worker.send(name, Some(bytes));
                     continue;
@@ -955,19 +1005,21 @@ impl Explorer {
                 let bytes = if reused.is_some() {
                     reused
                 } else {
-                    let size = arke_core::dirsize::dir_size_tree(
+                    let size = arke_core::dirsize::display_size_tree(
                         &*fs,
                         &full,
                         SEED_DEPTH,
                         cancel,
-                        &mut |sub| shared.put(sub.path, sub.size.bytes, sub.modified),
+                        &mut |sub| {
+                            shared.put(sub.path, sub.size.bytes, sub.modified, sub.size.partial)
+                        },
                     );
                     if cancel.load(Ordering::Relaxed) {
                         worker.finish();
                         return;
                     }
                     if let Some(size) = size {
-                        shared.put(full, size.bytes, modified);
+                        shared.put(full, size.bytes, modified, size.partial);
                     }
                     size.map(|s| s.bytes)
                 };
@@ -989,6 +1041,13 @@ impl Explorer {
             return;
         }
         self.folder_sizes.pending.remove(&name);
+        if cfg!(target_os = "macos") {
+            if bytes.is_none() || shared(cx).get(&dir.join(&*name)).is_some_and(|k| k.partial) {
+                self.folder_sizes.partial.insert(Arc::clone(&name));
+            } else {
+                self.folder_sizes.partial.remove(&name);
+            }
+        }
         let before = self.folder_sizes.sizes.get(&name).copied();
         if before != bytes {
             // Same as the last value: leave it so no re-sort is needed.
@@ -1003,8 +1062,8 @@ impl Explorer {
         if let Some(queue) = self.folder_sizes.queue.clone() {
             let restart = {
                 let mut todo = queue.todo.lock();
-                let idle = !todo.0.is_empty() && !todo.1;
-                todo.1 |= idle;
+                let idle = !todo.0.is_empty() && todo.1 == 0;
+                todo.1 += usize::from(idle);
                 idle
             };
             if restart {
@@ -1151,7 +1210,7 @@ mod tests {
         let b = a.join("b");
         let all = [u.to_path_buf(), a.clone(), b.clone(), c.clone()];
         for p in &all {
-            shared.put(p.clone(), 1, None);
+            shared.put(p.clone(), 1, None, false);
         }
         shared.outdate_with_ancestors(&b);
         // Walked again, but the last value is still there to show.
@@ -1165,4 +1224,76 @@ mod tests {
         let at = Some(SystemTime::now());
         assert_eq!(shared.reusable(&c, at), None);
     }
+}
+
+fn personal_item(name: &str) -> bool {
+    !name.starts_with('.')
+        && !name.eq_ignore_ascii_case("Applications")
+        && !name.eq_ignore_ascii_case("Library")
+        && arke_core::tree::parent(name).is_none()
+}
+
+#[cfg(target_os = "macos")]
+impl Explorer {
+    /// Reuse measured folder allocations and individual file lengths. No filesystem access on the render thread.
+    pub(super) fn storage_labels(&self) -> Vec<String> {
+        use arke_core::format::format_size;
+        let mut labels = Vec::new();
+        if crate::platform::macos::access::root() {
+            labels.push("ROOT · Administrator session".to_owned());
+        }
+        let Some(model) = self.model.as_ref().filter(|_| !self.search.mode) else {
+            return labels;
+        };
+        if model.path == crate::paths::home() && self.folder_sizes.is_on() {
+            let mut total = 0u64;
+            let mut pending = false;
+            for e in model.entries.iter().filter(|e| personal_item(&e.name)) {
+                if e.kind == EntryKind::File {
+                    total = total.saturating_add(e.size);
+                } else if e.kind == EntryKind::Dir {
+                    if let FolderSize::Known { bytes, .. } = self.folder_size(&e.name) {
+                        total = total.saturating_add(bytes);
+                        pending |= self.folder_sizes.partial.contains(&e.name);
+                    } else {
+                        pending = true;
+                    }
+                }
+            }
+            labels.push(format!(
+                "My files {}{}",
+                format_size(total),
+                if pending { " (partial)" } else { "" }
+            ));
+        }
+        if self.folder_sizes.dir.as_ref() == Some(&model.path)
+            && !self.folder_sizes.partial.is_empty()
+        {
+            labels.push(format!(
+                "{} incomplete folder sizes · some items unreadable",
+                self.folder_sizes.partial.len()
+            ));
+        }
+        if let Some((free, capacity)) =
+            crate::platform::macos::volumes::volume(&model.path).and_then(|v| v.space)
+        {
+            labels.push(format!(
+                "Disk {} used of {} · {} free",
+                format_size(capacity.saturating_sub(free)),
+                format_size(capacity),
+                format_size(free)
+            ));
+        }
+        labels
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mac_live_personal_items() {
+    for name in ["Library", "Applications", ".config", "Documents/child"] {
+        assert!(!personal_item(name), "{name}");
+    }
+    assert!(personal_item("Documents"));
+    assert!(personal_item("My Photos"));
 }
