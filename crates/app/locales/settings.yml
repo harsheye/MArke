@@ -7122,7 +7122,7 @@ settings.mac_quick_folders:
 settings.mac_quick_volumes:
   en: Include mounted volumes
 settings.mac_login:
-  en: Start Marke at login
+  en: Start Marke background service at login
 settings.mac_viewer:
   en: Reveal files from other apps in Marke
 

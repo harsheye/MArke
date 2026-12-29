@@ -1093,7 +1093,10 @@ fn mac_quick_search_controls(cx: &mut TestAppContext) {
     let (_ws, cx) = setup_workspace(cx, fs, "/demo");
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx)
-            .update(cx, |s, cx| s.update(|st| st.global_search = true, cx));
+            .update(cx, |s, cx| s.update(|st| {
+                st.global_search = true;
+                st.mac_quick_enabled = true;
+            }, cx));
     });
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();

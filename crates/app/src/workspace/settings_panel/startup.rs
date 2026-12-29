@@ -246,16 +246,15 @@ pub(super) fn start_menu(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEle
 }
 
 #[cfg(marke_intents)]
-pub(super) fn mac_login(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+pub(super) fn mac_login(_p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     use crate::platform::macos::intents;
     use gpui::prelude::*;
     let status = intents::login_status();
     let description = match status {
         2 => "Approval needed in System Settings → General → Login Items. Click to review.",
         -1 => "Login item unavailable. Use the signed Marke app in your user account.",
-        _ if !p.s.global_search || !p.s.mac_quick_enabled =>
-            "Starts without a window. Enable Search this Mac and Quick Search for the shortcut.",
-        _ => "Runs in the background without opening a window so Quick Search is ready.",
+        1 => "Starts at login and keeps enabled shortcuts available after the last window closes.",
+        _ => "Install the background service at login. When off, closing the last window quits Marke.",
     };
     card(
         Icon::Bolt,

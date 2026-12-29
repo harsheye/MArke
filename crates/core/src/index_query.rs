@@ -2,6 +2,7 @@
 //!
 //! | Syntax | Meaning |
 //! |---|---|
+//! | `screenshots from last 5 days`, `videos in the past 3 months` | rolling modification window |
 //! | `PDFs from last weekend`, `photos last week` | category and local modification date |
 //! | `regex:^invoice`, `fuzzy:rprt` | filename pattern or explicit similar names |
 //! | `report` | name match: as typed first, fuzzy (`rprt` finds report) only on request, see [`NameMatch`] |
@@ -129,6 +130,12 @@ impl TypeFilter {
     }
 
     fn accepts(self, name: &str, is_dir: bool) -> bool {
+        // macOS application bundles are directories in the index.
+        if self == Self::Executable && is_dir {
+            return name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("app"));
+        }
         if self == Self::Folder || is_dir {
             return self == Self::Folder && is_dir;
         }
@@ -219,6 +226,70 @@ pub enum NameMatch {
     Similar,
 }
 
+/// Folder-and-file phrasing helpers for [`Query::parse`].
+fn category_filter(term: &str) -> Option<&'static str> {
+    match term.to_ascii_lowercase().as_str() {
+        "pdf" | "pdfs" => Some("ext:pdf"),
+        "zip" | "zips" => Some("ext:zip"),
+        "txt" | "text" | "texts" => Some("ext:txt;md;markdown;rtf;log;text"),
+        "spreadsheet" | "spreadsheets" | "excel" => Some("ext:xls;xlsx;xlsm;csv;ods;numbers"),
+        "presentation" | "presentations" | "slides" | "powerpoint" => Some("ext:ppt;pptx;key;odp"),
+        "app" | "apps" | "application" | "applications" | "program" | "programs" => {
+            Some("type:app")
+        }
+        "code" => Some("type:code"),
+        "picture" | "photo" | "image" | "photos" | "images" | "pictures" => Some("type:image"),
+        "video" | "videos" | "movie" | "movies" => Some("type:video"),
+        "document" | "documents" | "docs" => Some("type:document"),
+        "song" | "songs" | "music" | "audio" => Some("type:audio"),
+        "archive" | "archives" => Some("type:archive"),
+        "file" | "files" => Some("file:"),
+        "folder" | "folders" | "directory" | "directories" => Some("folder:"),
+        _ => None,
+    }
+}
+
+fn looks_like_file(term: &str) -> bool {
+    if has_wildcard(term) {
+        return true;
+    }
+    let clean = term.trim_matches('"');
+    clean.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=10).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+fn is_folder_prep(term: &str) -> bool {
+    matches!(
+        term.to_ascii_lowercase().as_str(),
+        "from" | "in" | "inside" | "within" | "under"
+    )
+}
+
+fn is_determiner(term: &str) -> bool {
+    matches!(
+        term.to_ascii_lowercase().as_str(),
+        "this" | "the" | "that" | "a" | "an" | "my"
+    )
+}
+
+fn is_subject_connector(term: &str) -> bool {
+    matches!(
+        term.to_ascii_lowercase().as_str(),
+        "about" | "named" | "called" | "containing" | "with" | "name" | "of" | "for"
+    )
+}
+
+fn is_after_connector(term: &str) -> bool {
+    matches!(
+        term.to_ascii_lowercase().as_str(),
+        "named" | "called" | "of"
+    )
+}
+
 const DAY: i64 = 86_400;
 const KB: u64 = 1024;
 
@@ -254,13 +325,51 @@ impl Query {
                 .get(j + 1)
                 .map(|w| w.to_ascii_lowercase())
                 .unwrap_or_default();
-            if word == "downloaded" && (text.len() > 1 || q.modified.is_some()) {
+            if matches!(
+                word.as_str(),
+                "downloaded"
+                    | "downlaoded"
+                    | "downloded"
+                    | "downlod"
+                    | "downlaod"
+                    | "airdropped"
+                    | "airdroped"
+                    | "airdroppd"
+                    | "airdrop"
+            ) && (text.len() > 1 || q.modified.is_some())
+            {
                 q.location = Some("downloads".into());
                 text.remove(j);
                 if j > 0 && text[j - 1].eq_ignore_ascii_case("I") {
                     j -= 1;
                     text.remove(j);
                 }
+            } else if q.modified.is_some()
+                && matches!(
+                    word.as_str(),
+                    "modified" | "edited" | "updated" | "changed" | "saved"
+                )
+            {
+                text.remove(j);
+                if j > 0 && text[j - 1].eq_ignore_ascii_case("I") {
+                    j -= 1;
+                    text.remove(j);
+                }
+            } else if matches!(word.as_str(), "last" | "latest" | "newest" | "recent")
+                && (text.len() > 1
+                    || q.location.is_some()
+                    || q.modified.is_some()
+                    || !q.types.is_empty()
+                    || !q.ext.is_empty())
+            {
+                text.remove(j);
+            } else if matches!(word.as_str(), "stuff" | "things" | "items" | "everything")
+                && (q.location.is_some()
+                    || q.modified.is_some()
+                    || !q.types.is_empty()
+                    || !q.ext.is_empty())
+            {
+                text.remove(j);
             } else if matches!(word.as_str(), "in" | "from" | "on")
                 && matches!(
                     next.as_str(),
@@ -301,34 +410,51 @@ impl Query {
         // Preserve a bare name such as "Valor". Interpret type nouns with a
         // subject, including "zip file about valor" and "valor dist folder".
         let mut terms = text.as_slice();
-        while let Some((first, tail)) = terms.split_first() {
+        while terms.len() > 1 || (q.modified.is_some() && !terms.is_empty()) {
+            let Some((first, tail)) = terms.split_first() else {
+                break;
+            };
             if !matches!(
                 first.to_ascii_lowercase().as_str(),
-                "show" | "me" | "find" | "my" | "all" | "the" | "a" | "an" | "search" | "for"
+                "show"
+                    | "me"
+                    | "find"
+                    | "get"
+                    | "give"
+                    | "bring"
+                    | "fetch"
+                    | "open"
+                    | "pull"
+                    | "locate"
+                    | "please"
+                    | "my"
+                    | "all"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "search"
+                    | "for"
             ) {
                 break;
             }
             terms = tail;
         }
-        let category = |term: &str| match term.to_ascii_lowercase().as_str() {
-            "pdf" | "pdfs" => Some("ext:pdf"),
-            "zip" | "zips" => Some("ext:zip"),
-            "photo" | "image" | "photos" | "images" | "pictures" => Some("type:image"),
-            "video" | "videos" | "movie" | "movies" => Some("type:video"),
-            "documents" | "docs" => Some("type:document"),
-            "music" | "audio" => Some("type:audio"),
-            "archive" | "archives" => Some("type:archive"),
-            "file" | "files" => Some("file:"),
-            "folder" | "folders" | "directory" | "directories" => Some("folder:"),
-            _ => None,
-        };
-        if terms.iter().any(|word| category(word) == Some("folder:")) {
+        if q.try_folder_scope(terms, clock) {
+            if q.size.is_some() && q.kind.is_none() {
+                q.kind = Some(Kind::File);
+            }
+            return q;
+        }
+        if terms
+            .iter()
+            .any(|word| category_filter(word) == Some("folder:"))
+        {
             q.kind = Some(Kind::Folder);
             text = terms
                 .iter()
                 .copied()
                 .filter(|word| {
-                    category(word) != Some("folder:")
+                    category_filter(word) != Some("folder:")
                         && !matches!(
                             word.to_ascii_lowercase().as_str(),
                             "named"
@@ -342,39 +468,42 @@ impl Query {
                         )
                 })
                 .collect();
-        } else if let Some((&first, tail)) = terms.split_first() {
-            let suffix = terms
-                .last()
-                .and_then(|w| category(w))
-                .filter(|f| *f == "folder:" || *f == "file:");
-            if let Some(filter) = category(first).or(suffix) {
-                let prefix = category(first).is_some();
-                let mut subject = if prefix {
-                    tail
-                } else {
-                    &terms[..terms.len() - 1]
-                };
+        } else {
+            // Support both “PDF files named assignment” and “my assignment PDF”.
+            // Keep the subject even when no type noun follows a request prefix.
+            let mut subject = terms;
+            let mut filter = terms.first().and_then(|word| category_filter(word));
+            if filter.is_some() {
+                subject = &terms[1..];
+                if filter == Some("file:")
+                    && let Some(specific) = subject.first().and_then(|word| category_filter(word))
+                {
+                    filter = Some(specific);
+                    subject = &subject[1..];
+                }
+            } else if let Some(suffix) = terms.last().and_then(|word| category_filter(word)) {
+                filter = Some(suffix);
+                subject = &terms[..terms.len() - 1];
+                if suffix == "file:"
+                    && let Some(specific) = subject.last().and_then(|word| category_filter(word))
+                {
+                    filter = Some(specific);
+                    subject = &subject[..subject.len() - 1];
+                }
+            }
+            if let Some(filter) = filter {
+                q.apply_filter(filter, clock);
                 while let Some((word, rest)) = subject.split_first() {
-                    if !matches!(
-                        word.to_ascii_lowercase().as_str(),
-                        "file"
-                            | "files"
-                            | "about"
-                            | "named"
-                            | "called"
-                            | "containing"
-                            | "with"
-                            | "name"
-                            | "of"
-                            | "for"
-                    ) {
+                    if !is_subject_connector(word)
+                        && !is_determiner(word)
+                        && category_filter(word) != Some("file:")
+                    {
                         break;
                     }
                     subject = rest;
                 }
-                q.apply_filter(filter, clock);
-                text = subject.to_vec();
             }
+            text = subject.to_vec();
         }
         if q.kind == Some(Kind::Folder)
             && text.len() > 1
@@ -386,12 +515,135 @@ impl Query {
             q.folder_context = text.iter().map(|w| w.to_lowercase()).collect();
             text.clear();
         }
+        for word in &mut text {
+            match word.to_ascii_lowercase().as_str() {
+                "screenshots" | "screenshos" | "screensht" | "screenshts" | "screnshot"
+                | "screnshots" | "screensot" | "screensots" | "screeshot" | "screeshots" => {
+                    *word = "screenshot";
+                }
+                "vidoe" | "vidoes" | "vedio" | "vedios" => {
+                    q.types.push(TypeFilter::Video);
+                    *word = "";
+                }
+                "documets" | "docuemnts" | "documnts" => {
+                    q.types.push(TypeFilter::Document);
+                    *word = "";
+                }
+                _ => {}
+            }
+        }
+        text.retain(|w| !w.is_empty());
         q.text = text.join(" ");
         // Size only makes sense for files (folder sizes are not in the listing).
         if q.size.is_some() && q.kind.is_none() {
             q.kind = Some(Kind::File);
         }
         q
+    }
+
+    /// Parses prepositional folder scopes such as `"get me file from this folder valor.dmg rusti"`
+    /// or `"valor.dmg from rusti folder"` into folder + filename (`folder\file`) without forcing
+    /// [`Kind::Folder`].
+    fn try_folder_scope(&mut self, terms: &[&str], clock: Clock) -> bool {
+        let Some(prep_idx) = terms.iter().position(|w| is_folder_prep(w)) else {
+            return false;
+        };
+        if terms[..prep_idx]
+            .iter()
+            .any(|w| category_filter(w) == Some("folder:"))
+        {
+            return false;
+        }
+        let Some(rel_folder_idx) = terms[prep_idx + 1..]
+            .iter()
+            .position(|w| category_filter(w) == Some("folder:"))
+        else {
+            return false;
+        };
+        let folder_idx = prep_idx + 1 + rel_folder_idx;
+        let before = &terms[..prep_idx];
+        let between = &terms[prep_idx + 1..folder_idx];
+        let after = &terms[folder_idx + 1..];
+        let has_determiner = between.iter().any(|w| is_determiner(w));
+        let has_file_cue = before
+            .iter()
+            .any(|w| category_filter(w).is_some() || looks_like_file(w))
+            || self.kind == Some(Kind::File)
+            || !self.ext.is_empty()
+            || !self.types.is_empty();
+        if prep_idx == 0 && !(has_determiner || between.is_empty()) {
+            return false;
+        }
+        if prep_idx > 0 && !has_file_cue && !(between.is_empty() || has_determiner) {
+            return false;
+        }
+
+        let mut before_names = Vec::new();
+        for &word in before {
+            if let Some(filter) = category_filter(word) {
+                self.apply_filter(filter, clock);
+            } else if !is_subject_connector(word) {
+                before_names.push(word);
+            }
+        }
+        let between_folder: Vec<&str> = between
+            .iter()
+            .copied()
+            .filter(|w| !is_determiner(w))
+            .collect();
+        let after_terms: Vec<&str> = after
+            .iter()
+            .copied()
+            .filter(|w| !is_after_connector(w))
+            .collect();
+
+        let (file_terms, folder_terms): (Vec<&str>, Vec<&str>) = if !between_folder.is_empty() {
+            let mut files = before_names;
+            files.extend(after_terms);
+            (files, between_folder)
+        } else if !before_names.is_empty() {
+            (before_names, after_terms)
+        } else if after_terms.len() >= 2 {
+            let file_positions: Vec<usize> = after_terms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, w)| looks_like_file(w).then_some(i))
+                .collect();
+            if file_positions.len() == 1 {
+                let idx = file_positions[0];
+                let folders = after_terms
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx)
+                    .map(|(_, &w)| w)
+                    .collect();
+                (vec![after_terms[idx]], folders)
+            } else if has_determiner {
+                (vec![after_terms[0]], after_terms[1..].to_vec())
+            } else {
+                (after_terms[1..].to_vec(), vec![after_terms[0]])
+            }
+        } else if let Some(&single) = after_terms.first() {
+            if !looks_like_file(single) && (!self.ext.is_empty() || !self.types.is_empty()) {
+                (Vec::new(), vec![single])
+            } else {
+                (vec![single], Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        if self.kind.is_none() && self.types.is_empty() {
+            self.kind = Some(Kind::File);
+        }
+        if !file_terms.is_empty() && !folder_terms.is_empty() {
+            self.text = format!("{}\\{}", folder_terms.join(" "), file_terms.join(" "));
+        } else if !file_terms.is_empty() {
+            self.text = file_terms.join(" ");
+        } else if !folder_terms.is_empty() {
+            self.location = Some(folder_terms.join(" "));
+        }
+        true
     }
 
     /// Whether any filter (extension, size, date, kind, type, wildcard name) is set. Content
@@ -946,8 +1198,42 @@ fn parse_size_filter(value: &str) -> Option<(u64, u64)> {
 
 /// Recognize complete date phrases and leave quoted filename text alone.
 fn relative_phrase(words: &[(usize, &str)], clock: Clock) -> Option<(usize, (i64, i64))> {
-    let prefix = usize::from(words[0].1.eq_ignore_ascii_case("from"));
+    let mut prefix = 0;
+    if matches!(
+        words[0].1.to_ascii_lowercase().as_str(),
+        "from" | "in" | "within" | "over" | "during"
+    ) {
+        prefix += 1;
+    }
+    if words.get(prefix)?.1.eq_ignore_ascii_case("the") {
+        prefix += 1;
+    }
     let word = words.get(prefix)?.1.to_ascii_lowercase();
+    if matches!(word.as_str(), "last" | "past") {
+        let count = words.get(prefix + 1)?.1.to_ascii_lowercase();
+        let number = match count.as_str() {
+            "a" | "an" | "one" => Some(1),
+            "two" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            "ten" => Some(10),
+            "eleven" => Some(11),
+            "twelve" => Some(12),
+            _ => count.parse::<u32>().ok(),
+        };
+        if let Some(n) = number {
+            let unit = words.get(prefix + 2)?.1.to_ascii_lowercase();
+            return Some((prefix + 3, rolling_span(n, &unit, clock)?));
+        }
+        if word == "past" || matches!(count.as_str(), "hour" | "day" | "minute") {
+            return Some((prefix + 2, rolling_span(1, &count, clock)?));
+        }
+    }
     let (len, key) = match word.as_str() {
         "today" | "yesterday" => (1, word),
         "last" | "this" => {
@@ -960,6 +1246,37 @@ fn relative_phrase(words: &[(usize, &str)], clock: Clock) -> Option<(usize, (i64
         _ => return None,
     };
     Some((prefix + len, parse_date_span(&key, clock)?))
+}
+
+// Count back from the current instant. Calendar units keep the local time
+// and clamp to the last valid day, e.g. March 31 minus one month.
+fn rolling_span(n: u32, unit: &str, clock: Clock) -> Option<(i64, i64)> {
+    if n == 0 {
+        return None;
+    }
+    let n = i64::from(n);
+    let start = match unit {
+        "minute" | "minutes" | "min" | "mins" => clock.now.checked_sub(n * 60)?,
+        "hour" | "hours" | "hr" | "hrs" => clock.now.checked_sub(n * 3600)?,
+        "day" | "days" => clock.now.checked_sub(n * DAY)?,
+        "week" | "weeks" | "wk" | "wks" => clock.now.checked_sub(n * 7 * DAY)?,
+        "month" | "months" | "year" | "years" => {
+            let local = clock.now.checked_add(clock.utc_offset)?;
+            let (year, month, day) = civil_from_days(local.div_euclid(DAY));
+            let months = if unit.starts_with("year") { n * 12 } else { n };
+            let target = year * 12 + month - 1 - months;
+            let y = target.div_euclid(12);
+            let m = target.rem_euclid(12) + 1;
+            let first = days_from_civil(y, m, 1);
+            let next = days_from_civil(y + i64::from(m == 12), m % 12 + 1, 1);
+            (first + day.min(next - first) - 1)
+                .checked_mul(DAY)?
+                .checked_add(local.rem_euclid(DAY))?
+                .checked_sub(clock.utc_offset)?
+        }
+        _ => return None,
+    };
+    Some((start, clock.now.checked_add(1)?))
 }
 
 fn date_word(s: &str) -> String {
@@ -1193,6 +1510,89 @@ mod tests {
     }
 
     #[test]
+    fn conversational_search() {
+        let clock = tw();
+        for (phrase, text, age) in [
+            ("screenshots from last 5 days", "screenshot", 5 * DAY),
+            (
+                "show me screenshots from the past 24 hours",
+                "screenshot",
+                DAY,
+            ),
+            (
+                "show me my screenshots in the past 24 hours",
+                "screenshot",
+                DAY,
+            ),
+            ("past 24 hours", "", DAY),
+            ("show me everything I edited in the past day", "", DAY),
+            ("last 2 weeks", "", 14 * DAY),
+            (
+                "find my assignment from the last two weeks",
+                "assignment",
+                14 * DAY,
+            ),
+            (
+                "PDF files named my assignment over the past 3 months",
+                "assignment",
+                92 * DAY,
+            ),
+        ] {
+            let q = Query::parse(phrase, clock);
+            assert_eq!(q.text, text, "{phrase}");
+            assert_eq!(
+                q.modified,
+                Some((clock.now - age, clock.now + 1)),
+                "{phrase}"
+            );
+            assert!(q.accepts("assignment.pdf", false, 10, clock.now - age));
+            assert!(!q.accepts("assignment.pdf", false, 10, clock.now - age - 1));
+            assert!(!q.accepts("assignment.pdf", false, 10, clock.now + 1));
+        }
+        for (phrase, name) in [
+            ("my assignment pdf", "assignment.PDF"),
+            ("video files about assignment", "assignment.mov"),
+            ("my assignment text file", "assignment.txt"),
+            ("show me my assignment spreadsheet", "assignment.xlsx"),
+            ("presentation called assignment", "assignment.key"),
+        ] {
+            let q = Query::parse(phrase, clock);
+            assert_eq!(q.text, "assignment", "{phrase}");
+            assert!(q.accepts(name, false, 0, 0), "{phrase}");
+            assert!(!q.accepts("assignment.gif", false, 0, 0), "{phrase}");
+        }
+        assert_eq!(Query::parse("my assignment", clock).text, "assignment");
+        assert_eq!(
+            Query::parse("show me my assignment", clock).text,
+            "assignment"
+        );
+        let q = Query::parse("open the Calendar application", clock);
+        assert_eq!(q.text, "Calendar");
+        assert!(q.accepts("Calendar.app", true, 0, 0));
+        assert!(!q.accepts("Calendar", true, 0, 0));
+        for literal in [
+            r#""last 5 days""#,
+            "last 0 days",
+            "past 999999999999999 weeks",
+            "last 3 slides",
+        ] {
+            assert_eq!(Query::parse(literal, clock).modified, None);
+        }
+        let march = Clock {
+            now: local(2024, 3, 31) + 7200,
+            utc_offset: OFFSET,
+        };
+        assert_eq!(
+            Query::parse("last 1 month", march).modified.unwrap().0,
+            local(2024, 2, 29) + 7200
+        );
+        assert_eq!(
+            Query::parse("last 3 months", march).modified.unwrap().0,
+            local(2023, 12, 31) + 7200
+        );
+    }
+
+    #[test]
     fn smart_search() {
         let zip = Query::parse("zip file about valor", tw());
         assert_eq!(zip.text, "valor");
@@ -1253,6 +1653,28 @@ mod tests {
         assert!(q.fuzzy);
         assert_eq!(q.text, "rprt");
         assert_eq!(Query::parse(r#""last week""#, tw()).modified, None);
+
+        for phrase in [
+            "get me file from this folder valor.dmg rusti",
+            "get me file valor.dmg from this folder rusti",
+            "get me file from this folder rusti valor.dmg",
+            "get me valor.dmg from rusti folder",
+            "valor.dmg from rusti folder",
+        ] {
+            let q = Query::parse(phrase, tw());
+            assert_eq!(q.kind, Some(Kind::File), "{phrase}");
+            assert_eq!(q.text, r"rusti\valor.dmg", "{phrase}");
+            assert!(q.accepts("valor.dmg", false, 100, 0), "{phrase}");
+            assert!(!q.accepts("valor.dmg", true, 0, 0), "{phrase}");
+        }
+        let pdf_folder = Query::parse("get me pdfs from this folder rusti", tw());
+        assert_eq!(pdf_folder.ext, vec!["pdf"]);
+        assert_eq!(pdf_folder.location.as_deref(), Some("rusti"));
+        assert!(pdf_folder.text.is_empty());
+
+        let single_file = Query::parse("get me file from this folder valor.dmg", tw());
+        assert_eq!(single_file.kind, Some(Kind::File));
+        assert_eq!(single_file.text, "valor.dmg");
     }
 
     #[test]

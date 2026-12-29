@@ -28,7 +28,7 @@ typealias Receiver = @convention(c) (UnsafePointer<CChar>, UInt8) -> Void
     guard !text.isEmpty, !text.utf8.contains(0) else { return }
     guard let receiver else { pending.append((text, item)); return }
     text.withCString { receiver($0, item.rawValue) }
-    if item == .search || item == .marke || item == .reveal || item == .folder { NSApp.activate(ignoringOtherApps: true) }
+    if item == .search || item == .marke || item == .reveal || item == .folder || item == .activate { NSApp.activate(ignoringOtherApps: true) }
 }
 
 private let domain = "local.doomsday.Arke.items"
@@ -61,12 +61,45 @@ private let teamSigned: Bool = {
     else if !synced { waiting.append(id) }
 }
 
+@MainActor private final class ServiceMenu: NSObject, NSMenuDelegate {
+    static let shared = ServiceMenu()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let menu = NSMenu()
+    private var search: NSMenuItem!
+
+    func install() {
+        item.button?.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Marke")
+        item.button?.toolTip = "Marke"
+        menu.delegate = self
+        menu.autoenablesItems = false
+        menu.addItem(withTitle: "Open Marke", action: #selector(openMarke), keyEquivalent: "").target = self
+        search = menu.addItem(withTitle: "Quick Search", action: #selector(find), keyEquivalent: "")
+        search.target = self
+        menu.addItem(withTitle: "Window Switcher…", action: #selector(switcher), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Marke", action: #selector(quit), keyEquivalent: "q").target = self
+        item.menu = menu
+        NotificationCenter.default.addObserver(self, selector: #selector(refresh),
+            name: Notification.Name("MarkeLoginChanged"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refresh),
+            name: NSApplication.didBecomeActiveNotification, object: nil)
+        refresh()
+    }
+
+    @objc private func refresh() { item.isVisible = loginStatus() == 1 }
+    func menuNeedsUpdate(_ menu: NSMenu) { search.isEnabled = QuickSearch.shared.enabled }
+    @objc private func openMarke() { deliver("home", .activate) }
+    @objc private func find() { quickSearch() }
+    @objc private func switcher() { switcherOptions() }
+    @objc private func quit() { deliver("quit", .quit) }
+}
+
 @MainActor @_cdecl("marke_start")
 func start(_ callback: @escaping Receiver) {
     FileViewer.shared.install()
     receiver = callback
     QuickSearch.shared.install()
-    WindowSwitcher.shared.install()
+    if geteuid() != 0 { ServiceMenu.shared.install() }
     for (text, item) in pending { deliver(text, item) }
     pending.removeAll()
     guard let delegate = NSApp.delegate else { return }
@@ -328,4 +361,8 @@ func setViewer(_ active: Bool) {
             alert.runModal()
         }
     }
+}
+
+func quickAllowed(_ path: String) -> Bool {
+    path.withCString { marke_quick_allowed($0) }
 }

@@ -77,7 +77,7 @@ pub(crate) fn expand(input: &str) -> String {
     }
 }
 
-gpui::actions!(macos, [QuitArke, FullDiskAccess, SpotlightOptions, QuickSearch, WindowSwitcher]);
+gpui::actions!(macos, [QuitArke, SetupTour, FullDiskAccess, SpotlightOptions, QuickSearch, WindowSwitcher]);
 
 pub(crate) fn menus(cx: &mut gpui::App) {
     use crate::{explorer, update_quiet, workspace};
@@ -85,13 +85,25 @@ pub(crate) fn menus(cx: &mut gpui::App) {
     cx.on_action(|_: &QuitArke, cx| update_quiet::quit(update_quiet::QuitReason::User, cx));
     cx.on_action(|_: &FullDiskAccess, _| access::open_settings());
     #[cfg(marke_intents)]
+    cx.on_action(|_: &SetupTour, cx| intents::setup_tour(cx));
+    #[cfg(marke_intents)]
     cx.on_action(|_: &SpotlightOptions, _| intents::options());
     #[cfg(marke_intents)]
-    cx.on_action(|_: &QuickSearch, _| intents::quick_search());
+    cx.on_action(|_: &QuickSearch, cx| {
+        let store = crate::settings::SettingsStore::global(cx);
+        let s = &store.read(cx).settings;
+        if s.mac_quick_enabled && s.global_search {
+            intents::quick_search();
+        } else {
+            intents::setup_tour(cx);
+        }
+    });
     #[cfg(marke_intents)]
     cx.on_action(|_: &WindowSwitcher, _| intents::window_switcher());
     cx.set_menus([
         Menu::new("Marke").items([
+            #[cfg(marke_intents)]
+            MenuItem::action("Setup Tour…", SetupTour),
             #[cfg(marke_intents)]
             MenuItem::action("Quick Search", QuickSearch),
             #[cfg(marke_intents)]

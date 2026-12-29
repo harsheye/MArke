@@ -815,3 +815,78 @@ fn queries_reuse_scan_threads() {
         "30 queries on {cpus} threads made {created} scratch spaces"
     );
 }
+
+#[test]
+fn natural_search_checks_indexed_names_types_and_timestamps() {
+    let fs = FakeFs::new();
+    let clock = Clock {
+        now: 1_790_000_000,
+        utc_offset: 0,
+    };
+    let entry = |name: &str, age: u64| {
+        let modified = UNIX_EPOCH + Duration::from_secs(clock.now as u64 - age * 3600);
+        Entry::new(name, EntryKind::File, 50, Some(modified), 0)
+    };
+    let root = std::env::temp_dir().join("school");
+    fs.insert_dir(
+        &root,
+        vec![
+            entry("Screenshot new.png", 119),
+            entry("Screenshot old.png", 121),
+            entry("Assignment 1.pdf", 23),
+            entry("Assignment 2.pdf", 25),
+            entry("Assignment.txt", 20),
+            entry("Assignment.mp4", 24 * 13),
+            entry("Archive.mp4", 24 * 15),
+            dir("Calendar.app"),
+        ],
+    );
+    let index = Index::build(
+        fs.as_ref(),
+        std::slice::from_ref(&root),
+        2,
+        &AtomicBool::new(false),
+        &BuildProgress::default(),
+        &|| {},
+        false,
+    );
+    let (tx, rx) = flume::unbounded();
+    let folder = crate::search::SearchService::new(
+        fs,
+        Arc::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+    for (phrase, expected) in [
+        ("screenshots from last 5 days", "Screenshot new.png"),
+        (
+            "find my assignment PDF from the past 24 hours",
+            "Assignment 1.pdf",
+        ),
+        ("video files from last 2 weeks", "Assignment.mp4"),
+        (
+            "my assignment text file from last 3 months",
+            "Assignment.txt",
+        ),
+        ("calendar application", "Calendar.app"),
+    ] {
+        let query = Query {
+            names: NameMatch::Exact,
+            ..Query::parse(phrase, clock)
+        };
+        let hits = index.find(&query, 20, false, 3);
+        assert_eq!(hits.len(), 1, "{phrase}");
+        assert_eq!(hits[0].path.file_name().unwrap(), expected, "{phrase}");
+
+        // The main window also supports a scoped folder walk without an index.
+        let generation = folder.start(root.clone(), false, phrase, clock);
+        loop {
+            let results = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if results.generation == generation && !results.searching {
+                assert_eq!(results.hits.len(), 1, "{phrase}");
+                assert_eq!(results.hits[0].rel.to_string(), expected, "{phrase}");
+                break;
+            }
+        }
+    }
+}

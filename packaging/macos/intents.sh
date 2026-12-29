@@ -10,11 +10,12 @@ source="$PWD/crates/app/src/platform/macos/MarkeIntents.swift"
 echo '["AppIntent","AppEntity","AppEnum","AppShortcutsProvider","EntityQuery","OpenIntent"]' > "$out/protocols.json"
 quick="$PWD/crates/app/src/platform/macos/QuickSearch.swift"
 switcher="$PWD/crates/app/src/platform/macos/WindowSwitcher.swift"
-printf "%s\n" "$source" "$quick" "$switcher" > "$out/sources"
+tour="$PWD/crates/app/src/platform/macos/SetupTour.swift"
+printf "%s\n" "$source" "$quick" "$switcher" "$tour" > "$out/sources"
 echo "$out/Marke.swiftconstvalues" > "$out/values"
 xcrun swiftc -parse-as-library -O -target "$triple" -sdk "$sdk" -module-name Marke \
     -import-objc-header "$PWD/crates/app/src/platform/macos/MarkeIntents.h" -emit-object -emit-const-values -Xfrontend -const-gather-protocols-file \
-    -Xfrontend "$out/protocols.json" -whole-module-optimization "$source" "$quick" "$switcher" -o "$out/Marke.o"
+    -Xfrontend "$out/protocols.json" -whole-module-optimization "$source" "$quick" "$switcher" "$tour" -o "$out/Marke.o"
 xcrun appintentsmetadataprocessor --module-name Marke --sdk-root "$sdk" \
     --xcode-version "$(xcrun xcodebuild -version |awk '/Build version/{print $3}')" \
     --platform-family macOS --deployment-target 14.0 --target-triple "$triple" \

@@ -101,6 +101,7 @@ settings! {
         search_history remember_folders remember_commands home_recent_files search_network
         search_network_auto search_network_excluded
         mac_quick_enabled mac_quick_key mac_quick_files mac_quick_folders mac_quick_volumes
+        mac_clipboard_enabled mac_clipboard_limit mac_quick_glass_style mac_quick_tiles mac_quick_compact_empty mac_quick_previews mac_win_e_enabled
         mac_window_previews
         mac_volume_ids mac_folder_bookmarks mac_user_files mac_sort_migrated mac_shared mac_external mac_search_folders search_skipped_drives search_excluded net_places net_places_removed remote_places
         insecure_http dav_redirects place_names favorite_names favorite_files hidden_places sidebar_collapsed

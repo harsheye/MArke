@@ -4,14 +4,25 @@ import AppKit
     @MainActor static func main() {
         for minimized in [true, false] {
             for hidden in [true, false] {
-                for onSpace in [true, false] {
-                    let fg = !minimized && !hidden && onSpace
-                    precondition(SwitchScope.active.includes(minimized: minimized, hidden: hidden, onCurrentSpace: onSpace) == fg)
-                    precondition(SwitchScope.all.includes(minimized: minimized, hidden: hidden, onCurrentSpace: onSpace))
-                    precondition(!SwitchScope.off.includes(minimized: minimized, hidden: hidden, onCurrentSpace: onSpace))
-                }
+                let fg = !minimized && !hidden
+                precondition(SwitchScope.active.includes(minimized: minimized, hidden: hidden) == fg)
+                precondition(SwitchScope.all.includes(minimized: minimized, hidden: hidden))
+                precondition(!SwitchScope.off.includes(minimized: minimized, hidden: hidden))
             }
         }
+        let spaces = FullScreenSpaces(displays: [[
+            "Current Space": ["ManagedSpaceID": UInt64(9)],
+            "Spaces": [["ManagedSpaceID": UInt64(8), "pid": pid_t(23), "fs_wid": CGWindowID(41)],
+                       ["ManagedSpaceID": UInt64(9), "pid": pid_t(23), "fs_wid": CGWindowID(42)]]
+        ]])
+        precondition(spaces.current == [42] && spaces.owners == [41: 23, 42: 23])
+        let menu = ["Minimize", "", "Bring All to Front", "", "First", "Second"]
+        precondition(SwitchTarget.windowMenuIndex(menu, title: "Second") == 5)
+        for label in ["Minimize", "", "Missing", "Bring All to Front"] {
+            precondition(SwitchTarget.windowMenuIndex(menu, title: label) == nil)
+        }
+        precondition(SwitchTarget.windowMenuIndex(menu + ["First"], title: "First") == nil)
+        precondition(SwitchTarget.windowMenuIndex(menu + ["Minimize"], title: "Minimize") == nil)
         let wide = CGRect(x: 0, y: 0, width: 1920, height: 900)
         let desktop = CGSize(width: 3440, height: 1440)
         let grid = SwitchGrid(area: desktop, frames: [wide, wide, wide, wide, wide, wide, nil, nil],
@@ -63,20 +74,33 @@ import AppKit
         precondition(Set(targets.compactMap { $0.screen?.id }).count == 2)
 
         // Stage Manager strip windows have scaled thumbnail frames and nil titles without Screen Recording;
-        // they stay foreground when present in onScreenRecords, while off-Space windows stay background.
+        // missing screen records must never exclude the second window.
         let stripThumb = CGRect(x: 15, y: 400, width: 144, height: 90)
         let stripTargets = SwitchTarget.collect(pid: getpid(), name: "Test", hidden: false,
                                                 onScreenRecords: [ScreenWindow(id: 33, frame: stripThumb, rank: 3, title: nil)],
-                                                scope: .active)
-        precondition(stripTargets.count == 1 && stripTargets[0].screen?.id == 33 && stripTargets[0].tier == .foreground)
+                                                scope: .active, numberFor: { _ in nil })
+        precondition(stripTargets.count == 2 && stripTargets.compactMap { $0.screen?.id } == [33])
 
-        // Off-Space windows (empty onScreenRecords) are excluded from active foreground mode,
-        // and included as background ("Other Space") in active + background mode.
-        precondition(SwitchTarget.collect(pid: getpid(), name: "Test", hidden: false,
-                                          onScreenRecords: [], scope: .active).isEmpty)
-        let otherSpace = SwitchTarget.collect(pid: getpid(), name: "Test", hidden: false,
-                                              onScreenRecords: [], scope: .all)
-        precondition(otherSpace.count == 2 && otherSpace.allSatisfy { $0.tier == .background && $0.status == "Other Space" })
+        // Off-Space windows are just as active as windows on the current desktop.
+        for mode in [SwitchScope.active, .all] {
+            let staged = SwitchTarget.collect(pid: getpid(), name: "Test", hidden: false,
+                                              onScreenRecords: [], scope: mode)
+            precondition(staged.count == 2 && staged.allSatisfy { $0.tier == .foreground })
+        }
+        // Two identical frames and titles must resolve independently, even in reverse AX order.
+        let elements = targets.compactMap { $0.element }
+        for item in targets {
+            guard let id = item.screen?.id, let element = item.element else { preconditionFailure() }
+            let match = SwitchTarget.resolve(elements.reversed(), id: id, title: "", frame: rect)
+            precondition(match.map { CFEqual($0, element) } == true)
+        }
+        precondition(SwitchTarget.resolve(elements, id: 0, title: "", frame: rect) == nil)
+        var recent = targets
+        for item in targets + targets.reversed() {
+            SwitchTarget.recordActive(pid: item.pid, windowID: item.screen?.id)
+            SwitchTarget.sortTargets(&recent, frontPid: nil, keyWindowNumber: nil, recencyLookup: SwitchTarget.recency)
+            precondition(recent.first?.screen?.id == item.screen?.id)
+        }
 
         // Hidden apps are excluded in active mode and marked Hidden in active + background mode.
         precondition(SwitchTarget.collect(pid: getpid(), name: "Test", hidden: true,
@@ -91,24 +115,36 @@ import AppKit
             pid: getpid(), name: "Test", hidden: false,
             onScreenRecords: [],
             allRecords: [
-                ScreenWindow(id: 77, frame: rect, rank: 0, title: ""),
-                ScreenWindow(id: 78, frame: rect, rank: 1, title: "")
+                ScreenWindow(id: 77, frame: axFrame(of: elements[0])!, rank: 0, title: ""),
+                ScreenWindow(id: 78, frame: axFrame(of: elements[1])!, rank: 1, title: "")
             ],
-            scope: .active, inFullScreenSpace: true
+            scope: .active, numberFor: { _ in nil }
         )
         precondition(fsCrossWindow.count == 2 && fsCrossWindow.allSatisfy { $0.tier == .foreground && $0.status.isEmpty })
         precondition(Set(fsCrossWindow.compactMap { $0.screen?.id }) == [77, 78])
 
-        // Off-Space full-screen records matching a display size (e.g. Brave Full Screen omitted from AX)
-        // are recovered into active foreground mode.
+        // Off-Space full-screen records matching a display size or inset below browser/menu chrome
+        // (e.g. Brave Full Screen omitted from AX) are recovered into active foreground mode.
         let displaySize = CGSize(width: 3440, height: 1440)
         let recoveredFS = SwitchTarget.collect(
-            pid: getpid(), name: "Brave", hidden: false,
+            pid: 999999, name: "Brave", hidden: false,
             onScreenRecords: [],
-            allRecords: [ScreenWindow(id: 99, frame: CGRect(origin: .zero, size: displaySize), rank: 4, title: "Movie")],
-            scope: .active, inFullScreenSpace: false, screenSizes: [displaySize]
+            allRecords: [
+                ScreenWindow(id: 98, frame: CGRect(x: 0, y: 0, width: 3440, height: 117), rank: 3, title: ""),
+                ScreenWindow(id: 99, frame: CGRect(x: 0, y: 81, width: 3440, height: 1359), rank: 4, title: "Inbox - Brave")
+            ],
+            scope: .active, screenSizes: [displaySize]
         )
         precondition(recoveredFS.count == 1 && recoveredFS[0].tier == .foreground && recoveredFS[0].status == "Full Screen" && recoveredFS[0].screen?.id == 99)
+
+        // A single application can have multiple full-screen windows in separate Spaces.
+        let fullRecords = [CGWindowID(120), 121].map {
+            ScreenWindow(id: $0, frame: CGRect(origin: .zero, size: displaySize), rank: 1, title: "Same")
+        }
+        let twoFull = SwitchTarget.collect(pid: 999999, name: "Test", hidden: false,
+                                          onScreenRecords: [], allRecords: fullRecords,
+                                          scope: .active, screenSizes: [displaySize])
+        precondition(Set(twoFull.compactMap { $0.screen?.id }) == [120,121])
 
         // When AX returns nothing for an off-Space Desktop app while inside Full Screen,
         // recoverOffSpaceWindows keeps real titled/large windows and skips 500x500/menu-bar/tiny placeholders.
@@ -125,6 +161,36 @@ import AppKit
             screenSizes: [displaySize]
         )
         precondition(offSpaceRecovered.count == 1 && offSpaceRecovered[0].screen?.id == 114 && offSpaceRecovered[0].status.isEmpty)
+
+        // Most-recently-active sorting orders foreground targets strictly by MRU sequence,
+        // falling back to window rank when unvisited, while keeping background windows after foreground.
+        var sorted = [
+            SwitchTarget(pid: 10, name: "Older", title: "A", frame: nil,
+                         screen: ScreenWindow(id: 10, frame: rect, rank: 1, title: "A"),
+                         tier: .foreground, status: "", element: nil, localNumber: nil),
+            SwitchTarget(pid: 20, name: "Bg", title: "B", frame: nil,
+                         screen: ScreenWindow(id: 20, frame: rect, rank: 0, title: "B"),
+                         tier: .background, status: "Minimized", element: nil, localNumber: nil),
+            SwitchTarget(pid: 30, name: "RecentFS", title: "C", frame: nil,
+                         screen: ScreenWindow(id: 30, frame: rect, rank: Int.max, title: "C"),
+                         tier: .foreground, status: "Full Screen", element: nil, localNumber: nil),
+            SwitchTarget(pid: 40, name: "Front", title: "D", frame: nil,
+                         screen: ScreenWindow(id: 40, frame: rect, rank: 0, title: "D"),
+                         tier: .foreground, status: "", element: nil, localNumber: nil),
+        ]
+        SwitchTarget.sortTargets(&sorted, frontPid: 40, keyWindowNumber: nil) { target in
+            target.pid == 30 ? 9 : (target.pid == 40 ? 10 : 0)
+        }
+        precondition(sorted.map(\.pid) == [40, 30, 10, 20])
+
+        // Slow apps can still supply visible targets through WindowServer.
+        let record = ScreenWindow(id: 777, frame: rect, rank: 2, title: "Visible")
+        let missing = ScreenWindow(id: 778, frame: rect, rank: 3, title: "Unknown")
+        let fallback = SwitchTarget.fallback(pid: 42, name: "Slow", hidden: false, scope: .active,
+                                             visible: [record], records: [record, missing], screenSizes: [desktop])
+        precondition(fallback.count == 1 && fallback.first?.screen?.id == 777)
+        precondition(SwitchTarget.fallback(pid: 42, name: "Slow", hidden: true, scope: .active,
+                                           visible: [record], records: [record], screenSizes: [desktop]).isEmpty)
 
         for window in windows {
             precondition(visible.contains { Int($0.id) == window.windowNumber })
@@ -147,7 +213,7 @@ import AppKit
         RunLoop.main.add(check, forMode: .modalPanel)
         WindowSwitcher.shared.options()
         WindowSwitcher.shared.checkPanel()
-        print("Keyboard, panel, foreground/background scopes, Stage Manager, cycling, filtering, and covered windows passed.")
+        print("Independent window IDs, MRU, full-screen siblings, Stage Manager, keyboard, panel, filtering and scopes passed.")
     }
 }
 
@@ -172,10 +238,23 @@ extension WindowSwitcher {
         precondition(panel?.isVisible == true && panel?.isKeyWindow == false)
         let tiles = panel!.contentView!.subviews.compactMap { $0 as? SwitchTile }
         precondition(tiles.count == 2)
+        let numbers = panel!.contentView!.subviews
+            .compactMap { $0 as? NSTextField }
+            .filter { $0.accessibilityIdentifier().hasPrefix("tile-number-") }
+            .map(\.stringValue)
+        precondition(numbers == ["1", "2"])
+        let bar = tiles[0].subviews.first!
+        let top = tiles[0].isFlipped ? bar.frame.minY : tiles[0].bounds.height - bar.frame.maxY
+        precondition(bar.frame.minX == 14 && top == 41)
         let tips = tiles[0].subviews.first!.subviews.compactMap { ($0 as? NSButton)?.toolTip }
         precondition(tips == ["Close Window", "Minimize Window", "Full Screen / Zoom", "Force Quit Marke"])
         precondition(front == NSWorkspace.shared.frontmostApplication?.processIdentifier)
         precondition(press(48, [.maskAlternate, .maskShift]) && selection.index == 0)
+        precondition(tiles[0].selectedTile && !tiles[1].selectedTile)
+        let root = panel!.contentView!
+        for _ in 0..<100 { precondition(press(48)) }
+        precondition(panel!.contentView === root && tiles[0].superview === root)
+        precondition(tiles[0].selectedTile && !tiles[1].selectedTile)
         precondition(press(53) && panel?.isVisible == false && session == nil)
         session = UUID()
         loading = true

@@ -1,5 +1,7 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
+import CoreMedia
+import CoreVideo
 import ScreenCaptureKit
 
 enum SwitchScope: Int {
@@ -13,11 +15,10 @@ enum SwitchScope: Int {
         }
     }
 
-    // Current-Space windows (including covered and Stage Manager strip windows)
-    // belong to the foreground tier; minimized, hidden, and other-Space windows
-    // belong to the background tier.
-    func includes(minimized: Bool, hidden: Bool, onCurrentSpace: Bool = true) -> Bool {
-        let tier: WindowTier = (!minimized && !hidden && onCurrentSpace) ? .foreground : .background
+    // Stage Manager and full-screen Spaces can both hide an open window from
+    // the on-screen compositor list. Neither changes its eligibility.
+    func includes(minimized: Bool, hidden: Bool) -> Bool {
+        let tier: WindowTier = !minimized && !hidden ? .foreground : .background
         return includes(tier: tier)
     }
 }
@@ -64,8 +65,28 @@ private func isFullScreenAXWindow(_ element: AXUIElement) -> Bool {
     attribute(element, "AXFullScreen") as? Bool == true
 }
 
-// AX has no public window-number attribute. Match each window record only once,
-// in front-to-back order, even when several windows have identical bounds.
+// The optional AX bridge gives identical titles and fullscreen frames distinct
+// window IDs. Fall back to public AX metadata if the symbol is unavailable.
+private typealias WindowNumberLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+private let lookupNumber: WindowNumberLookup? = {
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+    return unsafeBitCast(symbol, to: WindowNumberLookup.self)
+}()
+
+private func axNumber(_ window: AXUIElement) -> CGWindowID? {
+    var number: CGWindowID = 0
+    guard lookupNumber?(window, &number) == .success, number != 0 else { return nil }
+    return number
+}
+
+private func focusedElement(_ pid: pid_t) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.08)
+    guard let ref = attribute(app, kAXFocusedWindowAttribute),
+          CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+    return (ref as! AXUIElement)
+}
+
 struct ScreenWindow {
     let id: CGWindowID
     let frame: CGRect
@@ -135,6 +156,35 @@ struct ScreenWindow {
     }
 }
 
+// Full-screen apps can expose only the current Space through AXWindows.
+// Read WindowServer's actual full-screen owners, never switch Spaces directly.
+private struct FullScreenSpaces {
+    var owners = [CGWindowID: pid_t]()
+    var current = Set<CGWindowID>()
+
+    init(displays: [[String: Any]]) {
+        for display in displays {
+            guard let spaces = display["Spaces"] as? [[String: Any]] else { continue }
+            let active = (display["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? UInt64
+            for space in spaces {
+                guard let id = space["fs_wid"] as? CGWindowID, id > 0,
+                      let pid = space["pid"] as? pid_t, pid > 0 else { continue }
+                owners[id] = pid
+                if let active, active == space["ManagedSpaceID"] as? UInt64 { current.insert(id) }
+            }
+        }
+    }
+
+    static func read() -> Self {
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let connection = dlsym(handle, "SLSMainConnectionID"),
+              let copy = dlsym(handle, "SLSCopyManagedDisplaySpaces") else { return Self(displays: []) }
+        let cid = unsafeBitCast(connection, to: (@convention(c) () -> Int32).self)()
+        let list = unsafeBitCast(copy, to: (@convention(c) (Int32) -> Unmanaged<CFArray>?).self)
+        return Self(displays: list(cid)?.takeRetainedValue() as? [[String: Any]] ?? [])
+    }
+}
+
 private struct SwitchTarget: @unchecked Sendable {
     let pid: pid_t
     let name: String
@@ -146,111 +196,100 @@ private struct SwitchTarget: @unchecked Sendable {
     let element: AXUIElement?
     let localNumber: Int?
 
+    private static func isFullScreenFrame(_ frame: CGRect, title: String? = nil,
+                                          screenSizes: [CGSize], allowToolbarInset: Bool = false) -> Bool {
+        guard frame.height >= 400 else { return false }
+        return screenSizes.contains { size in
+            guard abs(frame.width - size.width) <= 2 else { return false }
+            if abs(frame.height - size.height) <= 2 { return true }
+            return allowToolbarInset && !(title ?? "").isEmpty && frame.height >= size.height - 180
+        }
+    }
+
     static func collect(pid: pid_t, name: String, hidden: Bool,
                         onScreenRecords: [ScreenWindow], allRecords: [ScreenWindow] = [],
-                        scope: SwitchScope, inFullScreenSpace: Bool = false,
-                        screenSizes: [CGSize] = []) -> [Self] {
+                        scope: SwitchScope, screenSizes: [CGSize] = [],
+                        numberFor: (AXUIElement) -> CGWindowID? = axNumber,
+                        cached: [CGWindowID: AXUIElement] = [:]) -> [Self] {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
-        let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-
-        struct Candidate {
-            let element: AXUIElement
-            let role: String?
-            let minimized: Bool
-            let fullScreen: Bool
-            let title: String
-            let frame: CGRect?
-            var onScreen: ScreenWindow?
-            var preview: ScreenWindow?
+        var windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        // AX lists can briefly omit a sibling during a Space transition. Only
+        // reuse an element while the same app still owns that exact window.
+        for record in allRecords {
+            guard let prior = cached[record.id],
+                  !windows.contains(where: { CFEqual($0, prior) }),
+                  axNumber(prior) == record.id else { continue }
+            windows.append(prior)
         }
 
-        var candidates = [Candidate]()
-        for window in windows {
+        let visible = Dictionary(onScreenRecords.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var remaining = allRecords.filter { visible[$0.id] == nil }.map {
+            ScreenWindow(id: $0.id, frame: $0.frame, rank: Int.max, title: $0.title)
+        }
+        remaining.insert(contentsOf: onScreenRecords, at: 0)
+        var result = [Self]()
+        var claimed = Set<CGWindowID>()
+        // Reserve exact IDs before matching any windows by geometry. In particular,
+        // a minimized window must never be recovered as a second fullscreen tile.
+        let numbered = windows.map { window -> (AXUIElement, CGWindowID?) in
+            guard !Task.isCancelled else { return (window, nil) }
             AXUIElementSetMessagingTimeout(window, 0.15)
+            return (window, numberFor(window))
+        }
+        let reserved = Set(numbered.compactMap { $0.1 })
+        let known = Dictionary(remaining.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        remaining.removeAll { reserved.contains($0.id) }
+        for (window, number) in numbered {
+            guard !Task.isCancelled else { return [] }
             let role = attribute(window, kAXSubroleAttribute) as? String
-            guard role == kAXStandardWindowSubrole || role == kAXDialogSubrole else { continue }
+            let full = isFullScreenAXWindow(window)
+            guard role == kAXStandardWindowSubrole || role == kAXDialogSubrole || full else { continue }
+            if let number, !claimed.insert(number).inserted { continue }
             let minimized = attribute(window, kAXMinimizedAttribute) as? Bool ?? false
             let title = attribute(window, kAXTitleAttribute) as? String ?? ""
             let frame = axFrame(of: window)
-            let matchesScreen = frame.map { f in
-                f.height >= 400 && screenSizes.contains {
-                    abs(f.width - $0.width) <= 2 && abs(f.height - $0.height) <= 2
-                }
-            } ?? false
-            let fullScreen = isFullScreenAXWindow(window) || matchesScreen
-            candidates.append(Candidate(element: window, role: role, minimized: minimized,
-                                        fullScreen: fullScreen, title: title, frame: frame,
-                                        onScreen: nil, preview: nil))
-        }
-
-        var onScreenRemaining = onScreenRecords
-        // Pass 1: exact bounds or title matches against current-Space on-screen records.
-        if !hidden {
-            for i in candidates.indices where !candidates[i].minimized {
-                if let frame = candidates[i].frame,
-                   let hit = ScreenWindow.takeExactOrTitled(&onScreenRemaining, frame: frame,
-                                                            title: candidates[i].title) {
-                    candidates[i].onScreen = hit
+            var record: ScreenWindow?
+            if let number {
+                record = known[number] ?? ScreenWindow(id: number, frame: frame ?? .zero,
+                                                       rank: Int.max, title: title)
+            } else if let frame {
+                record = ScreenWindow.takeExactOrTitled(&remaining, frame: frame, title: title)
+                if record == nil && !minimized && !hidden {
+                    var strip = remaining.filter { visible[$0.id] != nil && $0.frame.width < 260 }
+                    if let match = ScreenWindow.takeByAspect(&strip, frame: frame) {
+                        remaining.removeAll { $0.id == match.id }
+                        record = match
+                    }
                 }
             }
-            // Pass 2: remaining current-Space records (e.g. Stage Manager thumbnails).
-            for i in candidates.indices where !candidates[i].minimized && candidates[i].onScreen == nil {
-                if let hit = ScreenWindow.takeByAspect(&onScreenRemaining, frame: candidates[i].frame) {
-                    candidates[i].onScreen = hit
-                }
-            }
+            guard scope.includes(minimized: minimized, hidden: hidden) else { continue }
+            let status = minimized ? "Minimized" : hidden ? "Hidden" : full ? "Full Screen" : ""
+            result.append(Self(pid: pid, name: name, title: title, frame: frame ?? record?.frame,
+                               screen: record, tier: minimized || hidden ? .background : .foreground,
+                               status: status, element: window, localNumber: nil))
         }
 
-        let claimedIDs = Set(candidates.compactMap { $0.onScreen?.id })
-        var allRemaining = allRecords.filter { !claimedIDs.contains($0.id) }
-
-        var result = [Self]()
-        for i in candidates.indices {
-            var item = candidates[i]
-            let onCurrentSpace = item.onScreen != nil
-            let isActiveWindow = !item.minimized && !hidden
-                && (onCurrentSpace || item.fullScreen || inFullScreenSpace)
-            let tier: WindowTier = isActiveWindow ? .foreground : .background
-            guard scope.includes(tier: tier) else { continue }
-            if item.onScreen == nil && !item.minimized && !hidden, let frame = item.frame {
-                item.preview = ScreenWindow.take(&allRemaining, frame: frame, title: item.title)
-            }
-            let status: String
-            if item.minimized {
-                status = "Minimized"
-            } else if hidden {
-                status = "Hidden"
-            } else if item.fullScreen {
-                status = "Full Screen"
-            } else if tier == .foreground {
-                status = ""
-            } else {
-                status = "Other Space"
-            }
-            let screen = item.onScreen ?? item.preview
-            let rank = onCurrentSpace ? item.onScreen?.rank : nil
-            let rankedScreen = screen.map { ScreenWindow(id: $0.id, frame: $0.frame, rank: rank ?? Int.max, title: $0.title) }
-            result.append(Self(pid: pid, name: name, title: item.title,
-                               frame: item.frame ?? rankedScreen?.frame,
-                               screen: rankedScreen, tier: tier, status: status,
-                               element: item.element, localNumber: nil))
-        }
-
-        // Some apps (e.g. Chromium/Brave) omit off-Space Full Screen windows from kAXWindowsAttribute.
-        // Recover them from the compositor window list when their frame matches a display size.
-        if !hidden && !screenSizes.isEmpty {
+        // Some apps (e.g. Chromium/Brave) omit off-Space Full Screen windows from kAXWindowsAttribute,
+        // or inset their main window beneath menu/tab chrome (e.g. 3440x1359 on a 3440x1440 screen).
+        // Recover them from the compositor window list when their frame matches a display.
+        if scope != .off && !hidden && !screenSizes.isEmpty {
             let claimedPreviewIDs = Set(result.compactMap { $0.screen?.id })
-            for record in allRemaining where !claimedPreviewIDs.contains(record.id) {
-                let isDisplayFullScreen = record.frame.height >= 400 && screenSizes.contains {
-                    abs(record.frame.width - $0.width) <= 2 && abs(record.frame.height - $0.height) <= 2
+            for record in remaining where !claimedPreviewIDs.contains(record.id) {
+                guard Self.isFullScreenFrame(record.frame, title: record.title,
+                                             screenSizes: screenSizes, allowToolbarInset: true) else {
+                    continue
                 }
-                guard isDisplayFullScreen else { continue }
                 let ranked = ScreenWindow(id: record.id, frame: record.frame, rank: Int.max, title: record.title)
                 result.append(Self(pid: pid, name: name, title: record.title ?? "",
                                    frame: record.frame, screen: ranked, tier: .foreground,
                                    status: "Full Screen", element: nil, localNumber: nil))
             }
+        }
+        if scope != .off && !hidden && !screenSizes.isEmpty {
+            result += Self.recoverOffSpaceWindows(pid: pid, name: name,
+                records: remaining.filter { windows.isEmpty || visible[$0.id] == nil },
+                claimedIDs: Set(result.compactMap { $0.screen?.id }), screenSizes: screenSizes)
         }
         return result
     }
@@ -267,9 +306,8 @@ private struct SwitchTarget: @unchecked Sendable {
             guard frame.width >= 200, frame.height >= 160 else { continue }
             if frame.height <= 40 && frame.width >= 800 && title.isEmpty { continue }
             if frame.width == 500 && frame.height == 500 && frame.minX <= 1 && title.isEmpty { continue }
-            let isDisplayFS = frame.height >= 400 && screenSizes.contains {
-                abs(frame.width - $0.width) <= 2 && abs(frame.height - $0.height) <= 2
-            }
+            let isDisplayFS = Self.isFullScreenFrame(frame, title: title,
+                                                     screenSizes: screenSizes, allowToolbarInset: true)
             guard !title.isEmpty || isDisplayFS || (frame.width >= 600 && frame.height >= 400) else {
                 continue
             }
@@ -282,225 +320,337 @@ private struct SwitchTarget: @unchecked Sendable {
         return result
     }
 
-    @MainActor private static var desktopCache = [pid_t: [Self]]()
+    @MainActor private static var elements = [CGWindowID: AXUIElement]()
 
-    @MainActor static func warmDesktopCache() async {
-        guard !frontIsFullScreen(NSWorkspace.shared.frontmostApplication?.processIdentifier) else { return }
-        _ = await list(.active)
+    @MainActor static func cacheWindows(_ pids: [pid_t]) async {
+        let records = ScreenWindow.inventory(onScreenOnly: false)
+        let live = Set(records.values.flatMap { $0.map(\.id) })
+        elements = elements.filter { live.contains($0.key) }
+        await withTaskGroup(of: [CGWindowID: AXUIElement].self) { group in
+            for pid in pids {
+                guard let frames = records[pid] else { continue }
+                group.addTask {
+                    let app = AXUIElementCreateApplication(pid)
+                    AXUIElementSetMessagingTimeout(app, 0.1)
+                    let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+                    var found = [CGWindowID: AXUIElement]()
+                    for window in windows {
+                        if let id = axNumber(window), frames.contains(where: { $0.id == id }) {
+                            found[id] = window
+                        }
+                    }
+                    return found
+                }
+            }
+            for await found in group where !Task.isCancelled {
+                elements.merge(found) { _, new in new }
+            }
+        }
     }
 
-    @MainActor static func frontIsFullScreen(_ frontPid: pid_t?) -> Bool {
-        guard let frontPid else { return false }
-        if frontPid == getpid() {
-            return NSApp.windows.contains {
-                ($0.isKeyWindow || $0.isMainWindow) && $0.styleMask.contains(.fullScreen)
-            }
+    @MainActor static func rememberFocus(pid: pid_t, window: AXUIElement?) {
+        if let window, let id = axNumber(window) {
+            elements[id] = window
+            recordActive(pid: pid, windowID: id)
+        } else {
+            recordActive(pid: pid, windowID: ScreenWindow.inventory()[pid]?.first?.id)
         }
-        let app = AXUIElementCreateApplication(frontPid)
-        AXUIElementSetMessagingTimeout(app, 0.15)
-        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            if let ref = attribute(app, attr), CFGetTypeID(ref) == AXUIElementGetTypeID() {
-                if isFullScreenAXWindow(ref as! AXUIElement) { return true }
-            }
+    }
+    @MainActor private static var activationSeq = 0
+    @MainActor private static var windowRecency = [CGWindowID: Int]()
+
+    @MainActor static func recordActive(pid: pid_t?, windowID: CGWindowID? = nil) {
+        guard let pid, pid > 0, let windowID else { return }
+        activationSeq += 1
+        windowRecency[windowID] = activationSeq
+    }
+
+    @MainActor static func recency(of target: SwitchTarget) -> Int {
+        target.screen.flatMap { windowRecency[$0.id] } ?? 0
+    }
+
+    static func sortTargets(_ targets: inout [Self], frontPid: pid_t?, keyWindowNumber: Int?,
+                            recencyLookup: (Self) -> Int) {
+        // Foreground windows first, ordered most recently active first (MRU),
+        // then front-to-back window stacking order.
+        targets.sort { a, b in
+            if a.tier != b.tier { return a.tier < b.tier }
+            let seqA = recencyLookup(a)
+            let seqB = recencyLookup(b)
+            if seqA != seqB { return seqA > seqB }
+            let r0 = a.tier == .foreground ? (a.screen?.rank ?? Int.max) : Int.max
+            let r1 = b.tier == .foreground ? (b.screen?.rank ?? Int.max) : Int.max
+            return (r0, a.name, a.title) < (r1, b.name, b.title)
         }
-        return false
+        if frontPid == getpid(), let keyWindowNumber,
+           let index = targets.firstIndex(where: { $0.localNumber == keyWindowNumber }), index > 0 {
+            let current = targets.remove(at: index)
+            targets.insert(current, at: 0)
+        } else if let index = targets.firstIndex(where: { $0.pid == frontPid && $0.tier == .foreground }), index > 0 {
+            let current = targets.remove(at: index)
+            targets.insert(current, at: 0)
+        }
+    }
+
+    @MainActor private static var previous = [CGWindowID: Self]()
+
+    @MainActor static func fallback(pid: pid_t, name: String, hidden: Bool, scope: SwitchScope,
+                                    visible: [ScreenWindow], records: [ScreenWindow],
+                                    screenSizes: [CGSize]) -> [Self] {
+        let shown = Dictionary(uniqueKeysWithValues: visible.map { ($0.id, $0) })
+        var targets = [Self]()
+        for record in records {
+            let old = previous[record.id]
+            let current = shown[record.id]
+            guard current != nil || old?.pid == pid || elements[record.id] != nil else { continue }
+            if current == nil && old == nil && scope == .active { continue }
+            let minimized = current == nil && old?.status == "Minimized"
+            guard scope.includes(minimized: minimized, hidden: hidden) else { continue }
+            let full = isFullScreenFrame(record.frame, title: record.title,
+                                         screenSizes: screenSizes, allowToolbarInset: true)
+            let screen = current ?? ScreenWindow(id: record.id, frame: record.frame,
+                                                  rank: Int.max, title: record.title)
+            targets.append(Self(pid: pid, name: name, title: record.title ?? old?.title ?? "",
+                                frame: screen.frame, screen: screen,
+                                tier: minimized || hidden ? .background : .foreground,
+                                status: minimized ? "Minimized" : hidden ? "Hidden" : full ? "Full Screen" : "",
+                                element: elements[record.id], localNumber: nil))
+        }
+        return targets
     }
 
     @MainActor static func list(_ scope: SwitchScope) async -> [Self] {
         let onScreen = ScreenWindow.inventory(onScreenOnly: true)
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let inFullScreenSpace = frontIsFullScreen(front)
         let allRecords = ScreenWindow.inventory(onScreenOnly: false)
-        let effectiveScope = scope
         var result = [Self]()
 
         for window in NSApp.windows where !(window is NSPanel) && window.level == .normal {
             let number = window.windowNumber
             let screen = onScreen[getpid()]?.first { Int($0.id) == number }
-            let onSpace = screen != nil || (window.isVisible && window.isOnActiveSpace)
             let isFullScreenWin = window.styleMask.contains(.fullScreen)
             let isActiveWin = !window.isMiniaturized && !NSApp.isHidden
-                && (onSpace || isFullScreenWin || inFullScreenSpace)
             let tier: WindowTier = isActiveWin ? .foreground : .background
-            guard effectiveScope.includes(tier: tier) else { continue }
+            guard scope.includes(tier: tier) else { continue }
             guard number > 0, window.isVisible || window.isMiniaturized || NSApp.isHidden else { continue }
             let status = window.isMiniaturized ? "Minimized"
                 : NSApp.isHidden ? "Hidden"
                 : isFullScreenWin ? "Full Screen"
-                : tier == .foreground ? "" : "Other Space"
-            let preview = screen ?? allRecords[getpid()]?.first { Int($0.id) == number }
+                : ""
+            let preview = screen ?? ScreenWindow(id: CGWindowID(number), frame: window.frame,
+                                                  rank: Int.max, title: window.title)
             result.append(Self(pid: getpid(), name: "Marke", title: window.title,
                                frame: window.frame, screen: preview, tier: tier, status: status,
                                element: nil, localNumber: number))
         }
 
         let screenSizes = NSScreen.screens.map(\.frame.size)
-        var byPid = [pid_t: [Self]]()
-        await withTaskGroup(of: (pid_t, String, Bool, [Self]).self) { group in
-            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-                let pid = app.processIdentifier, hidden = app.isHidden
-                guard pid > 0, pid != getpid() else { continue }
-                guard !hidden || effectiveScope == .all else { continue }
-                let spaceFrames = onScreen[pid] ?? []
-                let widerFrames = allRecords[pid] ?? []
-                let name = app.localizedName ?? "Application"
-                group.addTask {
-                    let items = Self.collect(pid: pid, name: name, hidden: hidden,
-                                             onScreenRecords: spaceFrames, allRecords: widerFrames,
-                                             scope: effectiveScope, inFullScreenSpace: inFullScreenSpace,
-                                             screenSizes: screenSizes)
-                    return (pid, name, hidden, items)
-                }
+        // A slow AX server must not hold up every other app or a quick release.
+        // Freeze the list at the deadline so late replies cannot move a tile.
+        let (replies, continuation) = AsyncStream<(pid_t, [Self])>.makeStream()
+        var pending = [pid_t: (name: String, hidden: Bool)]()
+        var workers = [Task<Void, Never>]()
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            let pid = app.processIdentifier, hidden = app.isHidden
+            guard pid > 0, pid != getpid(), !hidden || scope == .all else { continue }
+            let spaceFrames = onScreen[pid] ?? []
+            let widerFrames = allRecords[pid] ?? []
+            let name = app.localizedName ?? "Application"
+            pending[pid] = (name, hidden)
+            let cached = Dictionary(uniqueKeysWithValues: widerFrames.compactMap { frame in
+                elements[frame.id].map { (frame.id, $0) }
+            })
+            workers.append(Task.detached(priority: .userInitiated) {
+                guard !Task.isCancelled else { return }
+                let items = Self.collect(pid: pid, name: name, hidden: hidden,
+                                         onScreenRecords: spaceFrames, allRecords: widerFrames,
+                                         scope: scope, screenSizes: screenSizes, cached: cached)
+                continuation.yield((pid, items))
+            })
+        }
+        let deadline = Task {
+            try? await Task.sleep(for: .milliseconds(50))
+            continuation.finish()
+        }
+        if !pending.isEmpty {
+            for await (pid, items) in replies {
+                result += items
+                pending[pid] = nil
+                if pending.isEmpty { break }
             }
-            for await (pid, name, hidden, items) in group {
-                var finalItems = items
-                if inFullScreenSpace && !hidden && !items.contains(where: { $0.status != "Full Screen" }) {
-                    let widerFrames = allRecords[pid] ?? []
-                    let claimed = Set(items.compactMap { $0.screen?.id })
-                    if let cached = desktopCache[pid] {
-                        for item in cached {
-                            if let id = item.screen?.id {
-                                guard !claimed.contains(id),
-                                      let live = widerFrames.first(where: { $0.id == id }) else { continue }
-                                let ranked = ScreenWindow(id: live.id, frame: live.frame, rank: Int.max, title: live.title)
-                                finalItems.append(Self(pid: item.pid, name: item.name,
-                                                       title: item.title.isEmpty ? (live.title ?? "") : item.title,
-                                                       frame: live.frame, screen: ranked, tier: .foreground,
-                                                       status: item.status, element: item.element,
-                                                       localNumber: nil))
-                            } else if !widerFrames.isEmpty {
-                                finalItems.append(item)
-                            }
-                        }
-                    } else {
-                        finalItems += Self.recoverOffSpaceWindows(pid: pid, name: name, records: widerFrames,
-                                                                  claimedIDs: claimed, screenSizes: screenSizes)
-                    }
-                }
-                byPid[pid] = finalItems
-                result += finalItems
-            }
+        }
+        deadline.cancel()
+        continuation.finish()
+        workers.forEach { $0.cancel() }
+        guard !Task.isCancelled else { return [] }
+        for (pid, app) in pending {
+            result += fallback(pid: pid, name: app.name, hidden: app.hidden, scope: scope,
+                               visible: onScreen[pid] ?? [], records: allRecords[pid] ?? [],
+                               screenSizes: screenSizes)
         }
 
-        if !inFullScreenSpace {
-            var updated = [pid_t: [Self]]()
-            for (pid, items) in byPid {
-                updated[pid] = items.filter { $0.tier == .foreground && $0.status != "Full Screen" }
-            }
-            desktopCache = updated
+        let spaces = FullScreenSpaces.read()
+        for (id, pid) in spaces.owners {
+            guard !result.contains(where: { $0.screen?.id == id }),
+                  let record = allRecords[pid]?.first(where: { $0.id == id }),
+                  let app = NSRunningApplication(processIdentifier: pid), pid != getpid(),
+                  app.activationPolicy == .regular, !app.isHidden else { continue }
+            result.append(Self(pid: pid, name: app.localizedName ?? "Application",
+                               title: record.title ?? "", frame: record.frame, screen: record,
+                               tier: .foreground, status: "Full Screen", element: elements[id], localNumber: nil))
         }
+        // AX focus notifications can lag a Space change or name browser chrome.
+        if let front, NSWorkspace.shared.frontmostApplication?.processIdentifier == front,
+           let current = spaces.current.first(where: { spaces.owners[$0] == front }),
+           spaces.current.filter({ spaces.owners[$0] == front }).count == 1 {
+            recordActive(pid: front, windowID: current)
+        }
+        let liveIDs = Set(allRecords.values.flatMap { $0.map(\.id) }).union(result.compactMap { $0.screen?.id })
+        windowRecency = windowRecency.filter { liveIDs.contains($0.key) }
+        elements = elements.filter { liveIDs.contains($0.key) }
+        for item in result {
+            if let id = item.screen?.id, let element = item.element { elements[id] = element }
+        }
+        previous = Dictionary(result.compactMap { item in item.screen.map { ($0.id, item) } },
+                              uniquingKeysWith: { first, _ in first })
 
-        // Foreground windows first (front-to-back), then background windows.
-        result.sort {
-            let r0 = $0.tier == .foreground ? ($0.screen?.rank ?? Int.max) : Int.max
-            let r1 = $1.tier == .foreground ? ($1.screen?.rank ?? Int.max) : Int.max
-            return ($0.tier, r0, $0.name, $0.title) < ($1.tier, r1, $1.name, $1.title)
-        }
-        if front == getpid(), let keyNumber = NSApp.keyWindow?.windowNumber,
-           let index = result.firstIndex(where: { $0.localNumber == keyNumber }), index > 0 {
-            let current = result.remove(at: index)
-            result.insert(current, at: 0)
-        } else if let index = result.firstIndex(where: { $0.pid == front && $0.tier == .foreground }), index > 0 {
-            let current = result.remove(at: index)
-            result.insert(current, at: 0)
-        }
+        Self.sortTargets(&result, frontPid: front,
+                         keyWindowNumber: NSApp.keyWindow?.windowNumber,
+                         recencyLookup: { Self.recency(of: $0) })
         return result
     }
 
+    @MainActor static var pendingFocus: Task<Void, Never>?
+
+    // Never use the first fullscreen sibling as a substitute for the chosen window.
+    static func resolve(_ windows: [AXUIElement], id: CGWindowID?, title: String, frame: CGRect?) -> AXUIElement? {
+        if let id, let exact = windows.first(where: { axNumber($0) == id }) { return exact }
+        let matches = windows.filter { window in
+            if id != nil && axNumber(window) != nil { return false }
+            if !title.isEmpty { return attribute(window, kAXTitleAttribute) as? String == title }
+            return frame != nil && axFrame(of: window) == frame
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    // AppKit puts the dynamic window list after the last separator. Never
+    // interpret a matching command (e.g. a tab titled "Minimize") as a window.
+    static func windowMenuIndex(_ labels: [String], title: String) -> Int? {
+        guard !title.isEmpty, let separator = labels.lastIndex(of: "") else { return nil }
+        let matches = labels.indices.filter { labels[$0] == title }
+        guard matches.count == 1, let index = matches.first, index > separator else { return nil }
+        return index
+    }
+
+    private func selectWindowMenu(_ app: AXUIElement, id: CGWindowID) -> Bool {
+        func children(_ element: AXUIElement) -> [AXUIElement] {
+            attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        }
+        // Re-read the title by ID because the tab may have changed since the grid opened.
+        let records = ScreenWindow.inventory(onScreenOnly: false)[pid] ?? []
+        guard let record = records.first(where: { $0.id == id }),
+              let label = record.title, !label.isEmpty,
+              records.filter({ $0.title == label }).count == 1,
+              let bar = attribute(app, kAXMenuBarAttribute),
+              CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
+        for entry in children(bar as! AXUIElement) {
+            guard attribute(entry, kAXTitleAttribute) as? String == "Window",
+                  let menu = children(entry).first else { continue }
+            let items = children(menu)
+            let labels = items.map { attribute($0, kAXTitleAttribute) as? String ?? "" }
+            guard let index = Self.windowMenuIndex(labels, title: label),
+                  attribute(items[index], kAXRoleAttribute) as? String == kAXMenuItemRole,
+                  (attribute(items[index], kAXMenuItemCmdCharAttribute) as? String ?? "").isEmpty,
+                  attribute(items[index], kAXTitleAttribute) as? String == label,
+                  !Task.isCancelled else { return false }
+            return AXUIElementPerformAction(items[index], kAXPressAction as CFString) == .success
+        }
+        return false
+    }
+
     @MainActor func focus() {
+        Self.pendingFocus?.cancel()
         if let localNumber, let window = NSApp.window(withWindowNumber: localNumber) {
             NSApp.unhide(nil)
-            window.deminiaturize(nil)
-            let activateSelf: @MainActor () -> Void = {
-                NSApp.activate(ignoringOtherApps: true)
-                window.makeKeyAndOrderFront(nil)
-            }
-            if !window.isOnActiveSpace {
-                let config = NSWorkspace.OpenConfiguration()
-                config.activates = true
-                NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in
-                    Task { @MainActor in activateSelf() }
-                }
-            } else {
-                activateSelf()
-            }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
             return
         }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
         if app.isHidden { app.unhide() }
+        if NSApp.isActive { NSApp.yieldActivation(to: app) }
+        let started = ProcessInfo.processInfo.systemUptime
+        Self.pendingFocus = Task {
+            // In-process AX calls invoke AppKit directly on the calling thread.
+            await applyFocus(app, started: started, isolation: pid == getpid() ? MainActor.shared : nil)
+        }
+    }
+
+    private func applyFocus(_ app: NSRunningApplication, started: TimeInterval,
+                            isolation: isolated (any Actor)?) async {
         let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, 0.5)
-
-        let resolveElement: () -> AXUIElement? = {
-            if let element {
-                AXUIElementSetMessagingTimeout(element, 0.5)
-                if attribute(element, kAXRoleAttribute) != nil { return element }
+        AXUIElementSetMessagingTimeout(axApp, 0.12)
+        // Reassert the exact target while macOS changes Spaces. Stop if the
+        // user switches elsewhere, or the target disappears during transit.
+        var target = element
+        var triedMenu = false
+        var focusedSince: TimeInterval?
+        for delay in [0, 80, 160, 260, 350, 400, 450, 450] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled, !app.isTerminated else { return }
+            let front = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+            // A Space transition may temporarily activate a different app.
+            // Only continue through that handoff in the absence of new input.
+            let now = ProcessInfo.processInfo.systemUptime
+            if delay > 0 && [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < now - started
+            }) { return }
+            if let id = screen?.id, delay > 0, front == pid,
+               focusedElement(pid).flatMap(axNumber) == id,
+               ScreenWindow.inventory()[pid]?.contains(where: { $0.id == id }) == true {
+                if let focusedSince, now - focusedSince >= 0.35 {
+                    await Self.recordActive(pid: pid, windowID: id)
+                    return
+                }
+                focusedSince = focusedSince ?? now
+                continue
             }
-            guard let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
-            var firstStandard: AXUIElement?
-            for w in windows {
-                AXUIElementSetMessagingTimeout(w, 0.15)
-                let role = attribute(w, kAXSubroleAttribute) as? String
-                guard role == kAXStandardWindowSubrole || role == kAXDialogSubrole else { continue }
-                if firstStandard == nil { firstStandard = w }
-                let wTitle = attribute(w, kAXTitleAttribute) as? String ?? ""
-                if status == "Full Screen" && isFullScreenAXWindow(w) { return w }
-                if !title.isEmpty && wTitle == title { return w }
+            focusedSince = nil
+            if let current = target, attribute(current, kAXRoleAttribute) == nil { target = nil }
+            if target == nil, let id = screen?.id, let focused = focusedElement(pid), axNumber(focused) == id {
+                target = focused
             }
-            return firstStandard
-        }
-
-        let validElement = resolveElement()
-        let raiseWindow: @MainActor () -> Void = {
-            guard let targetEl = validElement ?? resolveElement() else { return }
-            if attribute(targetEl, kAXMinimizedAttribute) as? Bool == true {
-                AXUIElementSetAttributeValue(targetEl, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            if target == nil, let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] {
+                target = Self.resolve(windows, id: screen?.id, title: title, frame: frame)
             }
-            AXUIElementSetAttributeValue(targetEl, kAXMainAttribute as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, targetEl)
-            AXUIElementPerformAction(targetEl, kAXRaiseAction as CFString)
-        }
-
-        if #available(macOS 14.0, *), NSApp.isActive {
-            NSApp.yieldActivation(to: app)
-        }
-        let targetPid = pid
-        let bundleURL = app.bundleURL
-        let needsSpaceSwitch = validElement == nil || status == "Full Screen" || screen?.rank == Int.max
-        let openViaWorkspace: @MainActor () -> Void = {
-            guard let bundleURL else {
-                _ = app.activate(options: [])
+            if !triedMenu, let id = screen?.id, target == nil || delay >= 160,
+               FullScreenSpaces.read().owners[id] == pid {
+                triedMenu = true
+                if selectWindowMenu(axApp, id: id), let focused = focusedElement(pid), axNumber(focused) == id {
+                    target = focused
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let target {
+                AXUIElementSetMessagingTimeout(target, 0.12)
+                if status == "Minimized" || attribute(target, kAXMinimizedAttribute) as? Bool == true {
+                    AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                guard !Task.isCancelled else { return }
+                AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, target)
+                AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+            }
+            if delay == 0 || front != pid {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if !Task.isCancelled { _ = app.activate(options: []) }
+                }
+                guard !Task.isCancelled else { return }
                 AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                raiseWindow()
-                return
             }
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
-                Task { @MainActor in
-                    _ = app.activate(options: [])
-                    AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                    raiseWindow()
-                }
-            }
-        }
-        if needsSpaceSwitch {
-            openViaWorkspace()
-        } else {
-            raiseWindow()
-            let activated = app.activate(options: [])
-            AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            if !activated {
-                openViaWorkspace()
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45)) {
-                    if NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPid {
-                        openViaWorkspace()
-                    } else {
-                        raiseWindow()
-                    }
-                }
-            }
+            if let target, !Task.isCancelled { AXUIElementPerformAction(target, kAXRaiseAction as CFString) }
         }
     }
 
@@ -514,7 +664,7 @@ private struct SwitchTarget: @unchecked Sendable {
             AXUIElementPerformAction(closeBtn as! AXUIElement, kAXPressAction as CFString)
             return
         }
-        NSRunningApplication(processIdentifier: pid)?.terminate()
+        // A missing close button does not authorize quitting sibling windows.
     }
 
     @MainActor func toggleMinimize() {
@@ -569,10 +719,15 @@ private struct SwitchTarget: @unchecked Sendable {
     private var source: CFRunLoopSource?
     private var panel: NSPanel?
     private var previews: Task<Void, Never>?
-    private var snapshotTask: Task<Void, Never>?
+    private var focusObserver: AXObserver?
+    private var observedPID: pid_t?
+    private var keyObserver: NSObjectProtocol?
     private var activationObserver: NSObjectProtocol?
     private var spaceObserver: NSObjectProtocol?
+    private var windowScan: Task<Void, Never>?
     private var session: UUID?
+    private var listing: Task<Void, Never>?
+    private var tiles = [Int: SwitchTile]()
     private var loading = false
     private var released = false
     private var showGrid = false
@@ -582,8 +737,6 @@ private struct SwitchTarget: @unchecked Sendable {
     private var columns = 1
     private var eaten = Set<Int>()
     private var saveHandler: (@convention(c) (Int32, Bool) -> Void)?
-    private var fullSnapshots = [CGWindowID: NSImage]()
-    private var stripSnapshots = [CGWindowID: NSImage]()
 
     func registerSaveHandler(_ handler: @escaping @convention(c) (Int32, Bool) -> Void) {
         saveHandler = handler
@@ -598,15 +751,13 @@ private struct SwitchTarget: @unchecked Sendable {
 
     func install() {
         cancel()
-        stopSnapshotWatcher()
+        stopFocusWatcher()
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         tap = nil
         source = nil
         eaten.removeAll()
         guard scope != .off, geteuid() != 0, AXIsProcessTrusted() else {
-            fullSnapshots.removeAll()
-            stripSnapshots.removeAll()
             return
         }
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) {
@@ -622,8 +773,7 @@ private struct SwitchTarget: @unchecked Sendable {
             source = CFMachPortCreateRunLoopSource(nil, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
-            startSnapshotWatcher()
-            Task { @MainActor in await SwitchTarget.warmDesktopCache() }
+            startFocusWatcher()
         }
     }
 
@@ -633,7 +783,7 @@ private struct SwitchTarget: @unchecked Sendable {
         alert.informativeText = """
         Hold Option and press Tab to cycle through windows. Shift reverses direction. Type to filter, press 1–9 to jump, or Escape to cancel.
 
-        Active windows show foreground windows across Desktop, Stage Manager, and Full Screen Spaces. Background adds minimized windows, hidden apps, and windows on other Spaces.
+        Active windows include each open window across desktops, Stage Manager and full-screen Spaces, most recently used first. Background adds minimized windows and hidden apps.
 
         Switching needs Accessibility. Window previews optionally use Screen Recording.
         """
@@ -726,15 +876,13 @@ private struct SwitchTarget: @unchecked Sendable {
     }
 
     private func begin() {
+        SwitchTarget.pendingFocus?.cancel()
         cancel()
         let id = UUID()
         session = id
         loading = true
         let mode = scope
-        Task {
-            await captureOnScreenSnapshots(onlyFrontmost: true, includeStrips: false)
-        }
-        Task {
+        listing = Task {
             let targets = await SwitchTarget.list(mode)
             guard session == id else { return }
             all = targets
@@ -743,7 +891,7 @@ private struct SwitchTarget: @unchecked Sendable {
             if released { finish() }
         }
         Task {
-            try? await Task.sleep(for: .milliseconds(90))
+            try? await Task.sleep(for: .milliseconds(55))
             guard session == id && !released else { return }
             showGrid = true
             draw()
@@ -752,7 +900,15 @@ private struct SwitchTarget: @unchecked Sendable {
 
     private func move(_ step: Int) {
         if loading { selection.index += step; return }
+        let old = selection.index
         selection.move(step, count: filtered.count)
+        if step != 0, let before = tiles[old], let after = tiles[selection.index] {
+            guard old != selection.index else { return }
+            before.selectedTile = false
+            after.selectedTile = true
+            if visibleFeedOrder.count > 8 { schedulePreviewUpdate() }
+            return
+        }
         draw()
     }
 
@@ -766,10 +922,17 @@ private struct SwitchTarget: @unchecked Sendable {
         if loading { released = true; return }
         let target = filtered.indices.contains(selection.index) ? filtered[selection.index] : nil
         cancel()
-        DispatchQueue.main.async { target?.focus() }
+        DispatchQueue.main.async { [weak self] in
+            guard self?.session == nil else { return }
+            target?.focus()
+        }
     }
 
     private func cancel() {
+        listing?.cancel()
+        listing = nil
+        previewUpdate?.cancel()
+        tiles.removeAll()
         session = nil
         loading = false
         released = false
@@ -779,10 +942,18 @@ private struct SwitchTarget: @unchecked Sendable {
         all.removeAll()
         previews?.cancel()
         previews = nil
+        stopLiveFeeds()
         images.removeAll()
         imageViews.removeAll()
+        liveLayers.removeAll()
+        visibleFeedOrder.removeAll()
         panel?.orderOut(nil)
         panel?.contentView = nil
+    }
+
+    private func stopLiveFeeds() {
+        for feed in liveFeeds.values { feed.stop() }
+        liveFeeds.removeAll()
     }
 
     @objc private func pick(_ button: NSButton) {
@@ -792,6 +963,9 @@ private struct SwitchTarget: @unchecked Sendable {
 
     private var images = [CGWindowID: NSImage]()
     private var imageViews = [CGWindowID: NSImageView]()
+    private var liveLayers = [CGWindowID: CALayer]()
+    private var liveFeeds = [CGWindowID: LiveFeed]()
+    private var visibleFeedOrder = [CGWindowID]()
 
     private func headerText() -> String? {
         if !selection.query.isEmpty || filtered.isEmpty {
@@ -864,6 +1038,9 @@ private struct SwitchTarget: @unchecked Sendable {
                   size: 12, weight: .semibold)
         }
         imageViews.removeAll()
+        liveLayers.removeAll()
+        visibleFeedOrder.removeAll()
+        tiles.removeAll()
         for (i, rect) in grid.tiles {
             let item = filtered[i]
             let isBackground = item.tier == .background
@@ -883,7 +1060,7 @@ private struct SwitchTarget: @unchecked Sendable {
             view.layer?.masksToBounds = true
             view.layer?.minificationFilter = .trilinear
             view.layer?.magnificationFilter = .trilinear
-            if let id = item.screen?.id, let image = images[id] ?? fullSnapshots[id] ?? stripSnapshots[id] {
+            if let id = item.screen?.id, let image = images[id] {
                 view.imageScaling = .scaleProportionallyUpOrDown
                 view.imageAlignment = .alignCenter
                 view.image = image
@@ -895,8 +1072,32 @@ private struct SwitchTarget: @unchecked Sendable {
             view.alphaValue = isBackground ? 0.55 : 1.0
             if let id = item.screen?.id {
                 imageViews[id] = view
+                visibleFeedOrder.append(id)
+                let liveLayer = CALayer()
+                liveLayer.frame = NSRect(origin: .zero, size: previewRect.size)
+                liveLayer.contentsGravity = .resizeAspect
+                liveLayer.minificationFilter = .trilinear
+                liveLayer.magnificationFilter = .trilinear
+                liveLayer.isHidden = true
+                view.layer?.addSublayer(liveLayer)
+                liveLayers[id] = liveLayer
+                if let feed = liveFeeds[id] {
+                    feed.attach(to: liveLayer, host: view)
+                }
             }
             root.addSubview(view)
+            let numberBadge = NSTextField(labelWithString: "\(i + 1)")
+            numberBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+            numberBadge.textColor = .white
+            numberBadge.alignment = .center
+            numberBadge.wantsLayer = true
+            numberBadge.layer?.cornerRadius = 6
+            numberBadge.layer?.borderWidth = 1
+            numberBadge.layer?.masksToBounds = true
+            let numWidth = max(20, numberBadge.intrinsicContentSize.width + 10)
+            numberBadge.frame = NSRect(x: rect.minX + 14, y: rect.minY + 14, width: numWidth, height: 18)
+            numberBadge.setAccessibilityIdentifier("tile-number-\(i + 1)")
+            root.addSubview(numberBadge)
             if !item.status.isEmpty {
                 let pill = NSTextField(labelWithString: item.status)
                 pill.font = .systemFont(ofSize: 10, weight: .semibold)
@@ -915,6 +1116,8 @@ private struct SwitchTarget: @unchecked Sendable {
             click.target = self
             click.action = #selector(pick)
             click.tag = i
+            tiles[i] = click
+            click.numberBadge = numberBadge
             click.selectedTile = i == selection.index
             click.onWindowAction = { [weak self] kind in
                 self?.performTileAction(index: i, kind: kind)
@@ -948,78 +1151,108 @@ private struct SwitchTarget: @unchecked Sendable {
         }
     }
 
-    private func stopSnapshotWatcher() {
-        snapshotTask?.cancel()
-        snapshotTask = nil
-        if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
-            self.activationObserver = nil
+    private func observeFocusedWindow(_ pid: pid_t?) {
+        if let focusObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(focusObserver), .commonModes)
         }
-        if let spaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
-            self.spaceObserver = nil
-        }
+        focusObserver = nil
+        observedPID = pid
+        guard let pid, pid != getpid() else { return }
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, { _, window, _, _ in
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(window, &owner) == .success else { return }
+            MainActor.assumeIsolated {
+                guard owner == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+                SwitchTarget.rememberFocus(pid: owner, window: window)
+            }
+        }, &observer) == .success, let observer else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        guard AXObserverAddNotification(observer, app, kAXFocusedWindowChangedNotification as CFString, nil) == .success else { return }
+        focusObserver = observer
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     }
 
-    private func startSnapshotWatcher() {
-        guard scope != .off, defaults.bool(forKey: previewKey), CGPreflightScreenCaptureAccess() else { return }
-        stopSnapshotWatcher()
+    private func stopFocusWatcher() {
+        windowScan?.cancel()
+        windowScan = nil
+        observeFocusedWindow(nil)
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        keyObserver = nil
         let center = NSWorkspace.shared.notificationCenter
-        let scheduleCapture: @Sendable () -> Void = {
+        if let activationObserver { center.removeObserver(activationObserver) }
+        if let spaceObserver { center.removeObserver(spaceObserver) }
+        activationObserver = nil
+        spaceObserver = nil
+    }
+
+    private func trackFrontWindow() {
+        guard tap != nil, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        if observedPID != pid { observeFocusedWindow(pid) }
+        SwitchTarget.rememberFocus(pid: pid, window: focusedElement(pid))
+    }
+
+    // AXWindows can drop every window except the one in the current Space.
+    // Keep handles while they are available, without capturing any images.
+    private func cacheSpaceWindows(warmList: Bool = false) {
+        windowScan?.cancel()
+        let pids = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.processIdentifier != getpid()
+        }.map(\.processIdentifier)
+        windowScan = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            await SwitchTarget.cacheWindows(pids)
+            // Prime the first shortcut with verified window IDs, without capturing previews.
+            if warmList, !Task.isCancelled, session == nil {
+                _ = await SwitchTarget.list(scope)
+            }
+        }
+    }
+
+    private func startFocusWatcher() {
+        stopFocusWatcher()
+        let center = NSWorkspace.shared.notificationCenter
+        let update: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in self?.trackFrontWindow() }
+        }
+        activationObserver = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                               object: nil, queue: .main, using: update)
+        cacheSpaceWindows(warmList: true)
+        spaceObserver = center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+                                          object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                await SwitchTarget.warmDesktopCache()
-                try? await Task.sleep(for: .milliseconds(200))
-                await WindowSwitcher.shared.captureOnScreenSnapshots(onlyFrontmost: false, includeStrips: false)
-                try? await Task.sleep(for: .milliseconds(550))
-                await WindowSwitcher.shared.captureOnScreenSnapshots(onlyFrontmost: false, includeStrips: false)
+                self?.trackFrontWindow()
+                self?.cacheSpaceWindows()
             }
         }
-        activationObserver = center.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { _ in scheduleCapture() }
-        spaceObserver = center.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { _ in scheduleCapture() }
-        snapshotTask = Task {
-            // Pre-warm all on-screen windows concurrently at launch so Stage Manager tiles
-            // already have a preview on the very first Option-Tab press.
-            await SwitchTarget.warmDesktopCache()
-            await captureOnScreenSnapshots(onlyFrontmost: false, includeStrips: true)
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1.5))
-                guard !Task.isCancelled else { return }
-                if session == nil {
-                    await captureOnScreenSnapshots(onlyFrontmost: false, includeStrips: false)
-                }
-            }
-        }
+        keyObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                                                            object: nil, queue: .main, using: update)
+        trackFrontWindow()
     }
 
-    private func isFullSize(_ window: SCWindow, axSize: CGSize?) -> Bool {
-        guard window.isOnScreen, window.frame.width >= 260, window.frame.height >= 160 else {
-            return false
-        }
-        if let axSize, axSize.width > 0 {
-            return window.frame.width >= axSize.width * 0.65
-        }
-        return true
-    }
-
-    private func captureWindow(_ window: SCWindow, targetSize: CGSize) async -> NSImage? {
-        guard window.frame.width > 0, window.frame.height > 0 else { return nil }
+    private func makeStreamConfig(for window: SCWindow, targetSize: CGSize, live: Bool = false) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         let scale = min(2.0, min(targetSize.width / window.frame.width,
                                  targetSize.height / window.frame.height))
-        config.width = max(2, Int(window.frame.width * scale))
-        config.height = max(2, Int(window.frame.height * scale))
+        config.width = max(2, Int(window.frame.width * scale) & ~1)
+        config.height = max(2, Int(window.frame.height * scale) & ~1)
         config.scalesToFit = true
         if #available(macOS 14.0, *) { config.captureResolution = .best }
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
+        if live {
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 24)
+            config.queueDepth = 3
+        }
+        return config
+    }
+
+    private func captureWindow(_ window: SCWindow, targetSize: CGSize) async -> NSImage? {
+        guard window.frame.width > 0, window.frame.height > 0 else { return nil }
+        let config = makeStreamConfig(for: window, targetSize: targetSize)
         let filter = SCContentFilter(desktopIndependentWindow: window)
         guard let shot = try? await SCScreenshotManager.captureImage(contentFilter: filter,
             configuration: config), Self.hasVisiblePixels(shot) else { return nil }
@@ -1043,46 +1276,40 @@ private struct SwitchTarget: @unchecked Sendable {
         return false
     }
 
-    private func captureOnScreenSnapshots(onlyFrontmost: Bool, includeStrips: Bool) async {
-        guard scope != .off, defaults.bool(forKey: previewKey), CGPreflightScreenCaptureAccess(),
-              let content = try? await SCShareableContent.excludingDesktopWindows(true,
-                  onScreenWindowsOnly: false) else { return }
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let liveIDs = Set(content.windows.filter { $0.windowLayer == 0 }.map(\.windowID))
-        fullSnapshots = fullSnapshots.filter { liveIDs.contains($0.key) }
-        stripSnapshots = stripSnapshots.filter { liveIDs.contains($0.key) }
+    private var previewUpdate: Task<Void, Never>?
 
-        var jobs = [Task<(CGWindowID, Bool, NSImage?), Never>]()
-        for window in content.windows where window.windowLayer == 0 && window.isOnScreen {
-            let full = isFullSize(window, axSize: nil)
-            if !full && (!includeStrips || fullSnapshots[window.windowID] != nil) { continue }
-            if onlyFrontmost && window.owningApplication?.processID != frontPid { continue }
-            if window.owningApplication?.applicationName == "WindowManager" { continue }
-            let target = full ? CGSize(width: 1920, height: 1200) : CGSize(width: 640, height: 420)
-            jobs.append(Task { @MainActor in
-                (window.windowID, full, await self.captureWindow(window, targetSize: target))
-            })
-        }
-        for job in jobs {
-            if Task.isCancelled { return }
-            let (id, full, image) = await job.value
-            if let image {
-                if full { fullSnapshots[id] = image }
-                else if fullSnapshots[id] == nil { stripSnapshots[id] = image }
-            }
+    private func schedulePreviewUpdate() {
+        previewUpdate?.cancel()
+        previewUpdate = Task {
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            loadPreviews()
         }
     }
 
     private func loadPreviews() {
-        guard previews == nil, defaults.bool(forKey: previewKey), CGPreflightScreenCaptureAccess(),
+        previewUpdate?.cancel()
+        previews?.cancel()
+        previews = nil
+        let visibleIDs = Set(imageViews.keys)
+        for (id, feed) in liveFeeds where !visibleIDs.contains(id) {
+            feed.stop()
+            liveFeeds.removeValue(forKey: id)
+        }
+        guard defaults.bool(forKey: previewKey), CGPreflightScreenCaptureAccess(),
               !imageViews.isEmpty else { return }
-        let axSizes: [CGWindowID: CGSize] = Dictionary(
-            filtered.compactMap { item in
-                guard let id = item.screen?.id, let frame = item.frame else { return nil }
-                return (id, frame.size)
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
+        // Selection changes re-use feeds, but the selected tile always gets a
+        // stream even on pages with more windows than the hardware budget.
+        var order = visibleFeedOrder
+        if filtered.indices.contains(selection.index), let id = filtered[selection.index].screen?.id {
+            order.removeAll { $0 == id }
+            order.insert(id, at: 0)
+        }
+        let preferred = Set(order.prefix(8))
+        for (id, feed) in liveFeeds where !preferred.contains(id) {
+            feed.stop()
+            liveFeeds.removeValue(forKey: id)
+        }
         previews = Task {
             defer { if !Task.isCancelled { previews = nil } }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true,
@@ -1091,46 +1318,120 @@ private struct SwitchTarget: @unchecked Sendable {
                 content.windows.filter { $0.windowLayer == 0 }.map { ($0.windowID, $0) },
                 uniquingKeysWith: { first, _ in first }
             )
-            // Capture all visible tiles concurrently so previews appear together immediately.
+            guard !Task.isCancelled else { return }
+            // Desktop-independent streams continue across Spaces whenever the
+            // application and WindowServer supply frames. Never gate on isOnScreen.
+            for id in order.prefix(8) where liveFeeds[id] == nil {
+                guard let window = windowsByID[id], window.frame.width > 0, window.frame.height > 0,
+                      let view = imageViews[id], let layer = liveLayers[id] else { continue }
+                let size = CGSize(width: max(320, view.bounds.width * 2), height: max(200, view.bounds.height * 2))
+                let config = makeStreamConfig(for: window, targetSize: size, live: true)
+                liveFeeds[id] = LiveFeed(window: window, config: config, layer: layer, host: view)
+            }
             while !Task.isCancelled && !imageViews.isEmpty {
-                var jobs = [Task<Void, Never>]()
-                for (id, view) in imageViews {
-                    guard let window = windowsByID[id], window.frame.width > 0,
-                          window.frame.height > 0 else { continue }
-                    let fullSize = isFullSize(window, axSize: axSizes[id])
-                    if !fullSize, let cached = fullSnapshots[id] {
-                        images[id] = cached
-                        view.imageScaling = .scaleProportionallyUpOrDown
-                        view.imageAlignment = .alignCenter
-                        view.image = cached
-                        continue
-                    }
-                    if !window.isOnScreen, let cached = fullSnapshots[id] {
-                        images[id] = cached
-                        view.imageScaling = .scaleProportionallyUpOrDown
-                        view.imageAlignment = .alignCenter
-                        view.image = cached
-                        continue
-                    }
-                    let target = CGSize(width: max(1280, view.bounds.width * 2.5),
-                                        height: max(800, view.bounds.height * 2.5))
-                    jobs.append(Task { @MainActor in
-                        guard let image = await self.captureWindow(window, targetSize: target),
-                              !Task.isCancelled else { return }
-                        if fullSize { self.fullSnapshots[id] = image }
-                        else if self.fullSnapshots[id] == nil { self.stripSnapshots[id] = image }
-                        self.images[id] = image
-                        if let currentView = self.imageViews[id] {
-                            currentView.imageScaling = .scaleProportionallyUpOrDown
-                            currentView.imageAlignment = .alignCenter
-                            currentView.image = image
-                        }
-                    })
+                // A failed or stalled stream must not freeze the cached preview.
+                // Refresh overflow tiles and streams with no recent frame.
+                for id in order {
+                    guard !Task.isCancelled else { return }
+                    guard liveFeeds[id]?.recent != true, let window = windowsByID[id],
+                          let view = imageViews[id] else { continue }
+                    let size = CGSize(width: max(320, view.bounds.width * 2), height: max(200, view.bounds.height * 2))
+                    guard let shot = await captureWindow(window, targetSize: size),
+                          !Task.isCancelled, liveFeeds[id]?.recent != true else { continue }
+                    images[id] = shot
+                    liveLayers[id]?.isHidden = true
+                    view.imageScaling = .scaleProportionallyUpOrDown
+                    view.image = shot
                 }
-                for job in jobs { await job.value }
-                try? await Task.sleep(for: .milliseconds(900))
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
+    }
+}
+
+private struct LiveFrameBuffer: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+}
+
+@MainActor
+private final class LiveFeed: NSObject, SCStreamOutput {
+    private let stream: SCStream
+    private weak var layer: CALayer?
+    private weak var hostView: NSImageView?
+    private var lastBuffer: CVPixelBuffer?
+    private var lastFrame: TimeInterval = 0
+    var recent: Bool { !stopped && ProcessInfo.processInfo.systemUptime - lastFrame < 0.75 }
+    private var stopped = false
+    private static let sampleQueue = DispatchQueue(label: "marke.switcher.livefeed", qos: .userInteractive)
+
+    init?(window: SCWindow, config: SCStreamConfiguration, layer: CALayer, host: NSImageView) {
+        self.layer = layer
+        self.hostView = host
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        self.stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        super.init()
+        do {
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: Self.sampleQueue)
+            let stream = self.stream
+            Task { [weak self] in
+                do {
+                    try await stream.startCapture()
+                    if self?.stopped != false { try? await stream.stopCapture() }
+                } catch { self?.stop() }
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    func attach(to layer: CALayer, host: NSImageView) {
+        self.layer = layer
+        self.hostView = host
+        if let lastBuffer {
+            showSurface(of: lastBuffer, on: layer, host: host)
+        }
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        layer = nil
+        hostView = nil
+        lastBuffer = nil
+        let stream = self.stream
+        Task {
+            try? await stream.stopCapture()
+        }
+    }
+
+    nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                            of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let statusRaw = attachments.first?[.status] as? Int,
+              SCFrameStatus(rawValue: statusRaw) == .complete,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let wrapped = LiveFrameBuffer(buffer: pixelBuffer)
+        Task { @MainActor [weak self] in
+            self?.present(wrapped)
+        }
+    }
+
+    private func present(_ frame: LiveFrameBuffer) {
+        guard !stopped, let layer, let hostView else { return }
+        lastFrame = ProcessInfo.processInfo.systemUptime
+        lastBuffer = frame.buffer
+        showSurface(of: frame.buffer, on: layer, host: hostView)
+    }
+
+    private func showSurface(of buffer: CVPixelBuffer, on layer: CALayer, host: NSImageView) {
+        guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = surface
+        layer.isHidden = false
+        host.image = nil
+        CATransaction.commit()
     }
 }
 
@@ -1165,7 +1466,16 @@ private final class TileActionButton: NSButton {
 }
 
 private final class SwitchTile: NSButton {
-    var selectedTile = false { didSet { needsDisplay = true } }
+    weak var numberBadge: NSTextField?
+    var selectedTile = false {
+        didSet {
+            numberBadge?.layer?.backgroundColor = (selectedTile
+                ? NSColor(srgbRed: 0.04, green: 0.48, blue: 1, alpha: 0.92)
+                : NSColor.black.withAlphaComponent(0.72)).cgColor
+            numberBadge?.layer?.borderColor = NSColor.white.withAlphaComponent(selectedTile ? 0.4 : 0.18).cgColor
+            needsDisplay = true
+        }
+    }
     var onWindowAction: ((TileActionKind) -> Void)?
     private var hovered = false {
         didSet {
@@ -1182,7 +1492,7 @@ private final class SwitchTile: NSButton {
         title = ""
         let barW: CGFloat = 92
         let barH: CGFloat = 22
-        actionBar.frame = NSRect(x: max(4, frame.width - barW - 6), y: max(4, frame.height - barH - 6),
+        actionBar.frame = NSRect(x: 14, y: isFlipped ? 41 : bounds.height - barH - 41,
                                  width: barW, height: barH)
         actionBar.wantsLayer = true
         actionBar.layer?.cornerRadius = 11
@@ -1236,10 +1546,10 @@ private final class SwitchTile: NSButton {
         guard selectedTile || hovered else { return }
         let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 13, yRadius: 13)
         let blue = NSColor(srgbRed: 0.04, green: 0.48, blue: 1, alpha: 1)
-        blue.withAlphaComponent(selectedTile ? 0.10 : 0.05).setFill()
+        blue.withAlphaComponent(selectedTile ? 0.14 : 0.025).setFill()
         outline.fill()
-        blue.withAlphaComponent(selectedTile ? 1 : 0.72).setStroke()
-        outline.lineWidth = selectedTile ? 2.5 : 2
+        blue.withAlphaComponent(selectedTile ? 1 : 0.38).setStroke()
+        outline.lineWidth = selectedTile ? 3 : 1.5
         outline.stroke()
     }
 }

@@ -1449,6 +1449,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(marke_intents)]
+        if !cfg!(test) && !crate::platform::macos::access::root() {
+            crate::platform::macos::intents::setup_tour(cx);
+            return;
+        }
         let existing = self.pages.welcome.as_ref().map(|p| p.owner.clone());
         if self.go_to_page(existing.as_ref(), window, cx) {
             self.focus_active(window, cx);

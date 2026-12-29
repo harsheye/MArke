@@ -36,13 +36,17 @@ Keychain may ask for permission for `/usr/bin/codesign` to use the Arke Local De
 
 Keep the same certificate, bundle ID and path. Switching from ad hoc signing can require one fresh privacy approval. A stable signing requirement helps macOS recognize updates, but macOS controls privacy decisions. See [Apple’s code signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
 
-## Folder access and optional Full Disk Access
+## Setup tour
 
-The welcome screen offers three choices. **Keep Current Settings** leaves your current search locations and system permissions alone.
+On a fresh profile, the first browser window shows a three-step tour. Reopen it with **Marke → Setup Tour…**. Back keeps the draft. Skip discards changes. Finish applies the choices. The background service, ⌘E, Option-Tab, Quick Search, local indexing and clipboard history start off.
 
-1. **Selected Folders** replaces search locations with checked common folders, custom folders and external drives.
-2. **My Files** indexes your home directory except Applications, Library and hidden folders. This covers ordinary files in the home directory itself and new personal folders. Reapply under **Settings → Search → Use My Files**. To switch back, remove the home root and add folders.
-3. **Full Disk Access** opens System Settings after confirmation. Approve Marke manually and reopen it. This option keeps the current index scope. [Apple’s Full Disk Access guide](https://support.apple.com/en-us/149699) describes the system permission.
+1. **Keep Marke within reach** offers the login service and ⌘E independently. With the service off, closing the last window quits Marke.
+2. **Switch between windows** lets you preview Option-Tab using sample windows before choosing Off, Active windows or All windows. The preview requires no permissions. Enabling switching may prompt for Accessibility.
+3. **Find files from any app** demonstrates the configured shortcut and a date query. When enabling search without an existing scope, select folders or drives, or choose My Files for the home directory except Applications, Library and hidden folders. Change locations in **Settings → Search**. Turning off Quick Search leaves an existing in-app index alone.
+
+Full Disk Access remains available through **Marke → Full Disk Access…**. [Apple’s Full Disk Access guide](https://support.apple.com/en-us/149699) describes the system permission.
+
+Run `bash packaging/macos/test-setup-tour.sh` to test navigation and staged choices with a simulated login service.
 
 ## Storage and permissions
 
@@ -168,19 +172,45 @@ This prototype still has upstream desktop integration controls and some Windows-
 
 ### Marke Quick Search
 
-Start the packaged app once. Press **Control–Option–Space** in any application to toggle Quick Search. The shortcut uses the native hotkey API and Marke’s existing search index. It does not require Core Spotlight publication or a Team ID. If another app owns the shortcut, use **Marke → Quick Search**.
+Enable Quick Search in the setup tour. Press **Control–Option–Space** in any application to toggle Quick Search. The shortcut uses the native hotkey API and Marke’s existing search index. It does not require Core Spotlight publication or a Team ID. If another app owns the shortcut, use **Marke → Quick Search**.
 
-Enter a name or a query such as `valor dist folder rusti` or `PDFs from last week`. Use ↑ and ↓ to select, Return to open a folder in Marke or a file with its default app, ⌥Return to show the selection in Finder, ⌘Return for the full search, and Escape to dismiss. Closing the last browser window leaves the packaged app running. Use ⌘Q to quit and release the shortcut. Quick Search is disabled for root sessions.
+Enter a name or a query such as `valor dist folder rusti` or `PDFs from last week`. The panel shows up to 25 indexed matches, plus matching applications from /Applications, ~/Applications, /System/Applications and its Utilities folder. App bundles follow the folder scope. The Running tab lists regular applications reported by macOS independently of the index. Quit sends a normal request to the selected running copy. The app can ask to save changes or cancel.
 
-In **Settings → Search → Quick Search**, click **Edit**, press a combination or use the controls to select a letter, number or Space with Control, Option or Command. Shift is optional. Click **Save** to apply. **Use Default** selects ⌃⌥Space. Escape cancels. The shortcut uses physical US key positions. Switching off Quick Search releases the shortcut immediately. Select files, folders or both, and choose whether to include mounted volumes. At least one type stays selected. These filters apply to the panel, while ⌘Return opens the full search. The panel depends on Search this Mac and its indexed folders.
+Quick Search and the main search box both understand English requests such as `screenshots from last 5 days`, `PDFs from the past 24 hours`, `videos in the last 2 weeks`, `my assignment text file from last 3 months` and `Calendar application`. Dates use the item's modification time. Numbered ranges count back from now. Months and years use the calendar, so one month before March 31 falls on the last day of February. A phrase like `last week` still means the previous calendar week. Try `find my assignment` to match names across file types. Use `content:` in main search to look inside files.
+
+Choose **List** (default) or **Tiles** under **Settings → General → Quick Search → Quick Search layout**. With **Hide empty results panel** enabled, the bar opens alone and shows saved pins after four idle seconds. Press ↓ for recent items. Use ← and → to move among pins or tiles with the caret at the end of the query.
+
+Press Tab to reveal a fixed preview above independently scrollable actions. List expands to the right of the results. Tiles opens an overlay opposite the selected tile. Click once to select, double-click to open, or click an action. Click the type under the selected path to filter results. Tab switches the arrow keys between results and actions. Press Return to run the highlighted action or Escape to return to results. The top-right ellipsis opens the actions menu.
+
+With an empty query, the first four tabs show recently opened items. Quick Search keeps up to 30 distinct paths in local preferences. Choose **Actions → Clear Recent Items** to erase them. This history only covers Quick Search. Sort by name, path or kind, or restore the default order.
+
+| Shortcut | Quick Search action |
+| --- | --- |
+| ⌘1 through ⌘5 | All, Files, Folders, Apps, Running |
+| ⌘6 | Clipboard, when enabled |
+| Tab | Switch between results and actions |
+| ↑ / ↓ | Select a result or action |
+| Return or ⌘O | Open a file in its default app, open a folder in Marke, launch or activate an app |
+| ⌘K or right-click | Show actions for the result |
+| ⇧⌘O | Open With for files, including Other… |
+| ⌘D | Select the item in its parent folder in Marke |
+| ⌥Return | Reveal in Finder |
+| ⇧⌘C | Copy path |
+| ⌥⌘Q | Request quit for a selected running app other than Marke |
+| ⌘Return | Open the full query in Marke |
+| Escape | Dismiss |
+
+With the service enabled, closing the last Marke window removes Marke from the Dock and ⌘Tab. The same process keeps the index, Quick Search, ⌘E and Option-Tab available according to your settings. Use the folder icon in the menu bar to open Marke, toggle Quick Search, configure the switcher or quit. Opening a browser window restores the Dock icon. Quit Marke (⌘Q in the browser) stops the background features until the next launch. Quick Search is disabled for root sessions.
+
+In **Settings → General → Quick Search**, click **Edit**, press a combination or use the controls to select a letter, number or Space with Control, Option or Command. Shift is optional. Click **Save** to apply. **Use Default** selects ⌃⌥Space. Escape cancels. The shortcut uses physical US key positions. Switching off Quick Search releases the shortcut immediately. Select files, folders or both, and choose whether to include mounted volumes. At least one type stays selected. These filters apply to the panel, while ⌘Return opens the full search. The panel depends on Search this Mac and its indexed folders.
 
 Run `bash packaging/macos/test-quick-search.sh` in a graphical Mac session to check app-local hotkey event handling, focus and re-registration without sending keyboard input to any other process.
 
 ### Background login
 
-Turn on **Settings → General → Startup and background → Start Marke at login**. If macOS requests approval, review Marke in System Settings → General → Login Items. The switch reads the system registration, independent of imported search preferences. Leave **Search this Mac** and **Quick Search** enabled for the global shortcut.
+Turn on **Settings → General → Startup and background → Start Marke background service at login**. If macOS requests approval, review Marke in System Settings → General → Login Items. The switch reads the system registration, independent of imported search preferences. Leave **Search this Mac** and **Quick Search** enabled for the global shortcut.
 
-The signed helper in Contents/Library/LoginItems starts the enclosing app with `--background` through LaunchServices. It skips launch when Marke is already running. Disabling the option removes the registration for future logins. ⌘Q still quits the current session.
+The signed helper in Contents/Library/LoginItems starts the enclosing app with `--background` through LaunchServices in accessory mode, without a browser window or Dock icon. It skips launch when Marke is already running. Disabling the option removes the registration for future logins. ⌘Q still quits the current session.
 
 ### Reveal downloads in Marke
 
@@ -193,11 +223,15 @@ Open **Settings → General → Window Switcher → Configure…** or use **Mark
 - **Active windows only** lists open windows across apps, including covered windows, Stage Manager groups and windows on other Spaces when exposed by Accessibility. It excludes minimized windows and hidden apps.
 - **Active + background windows** adds minimized windows and hidden apps. Selecting a minimized or hidden window restores it.
 
-Tap **Option-Tab** to switch, or keep Option down to see the grid. Tab moves forward, Shift-Tab goes back, arrow keys navigate and typing filters by app or window title. Use 1–9 before filtering to jump. Click, press Return or release Option to select. Escape cancels. The grid orders visible windows front to back and places background windows last.
+Tap **Option-Tab** to switch, or keep Option down to see the grid. Tab moves forward, Shift-Tab goes back, arrow keys navigate and typing filters by app or window title. Use 1–9 before filtering to jump. Click, press Return or release Option to select. Escape cancels. The grid lists each window separately, most recently focused first, with hidden and minimized windows last. The order stays fixed during a switching session. Tab changes within a window update its title and preview.
 
-Optional previews periodically refresh ScreenCaptureKit snapshots for matching windows while the panel is open. Keep **Show window previews** checked and allow Screen Recording if prompted. Without that access, app icons and titles still work. Images are held in memory for the current switch only. The switcher matches Accessibility windows with the desktop by app and frame. Apps with custom window roles, duplicate frames or inaccessible windows may be missing or ambiguous.
+Hover over a preview to reveal Close, Minimize, Full Screen / Zoom and Force Quit in its upper-left corner. Force Quit affects the entire app.
 
-Run `bash packaging/macos/test-window-switcher.sh` in a graphical session. It tests filtering, keyboard handling and overlapping windows locally without installing a global keyboard tap. To check cross-app behavior manually, open two windows of one app, cover one, minimize another window and hide a different app. Verify both covered and covering windows appear in active mode, then select the minimized and hidden windows in the wider mode.
+While the panel is open, ScreenCaptureKit streams up to eight previews at 24 fps and refreshes other tiles with snapshots. Protected content and apps suspended by macOS may show a still image or icon. Keep **Show window previews** checked and allow Screen Recording if prompted. Without that access, app icons and titles still work. Images are held in memory for the current switch only. Marke resolves window IDs using the optional macOS _AXUIElementGetWindow symbol. If unavailable, title and frame matching can be ambiguous. Some apps do not expose every window to Accessibility.
+
+For full-screen windows, Marke optionally reads the window IDs and current Spaces from WindowServer. If Accessibility omits a full-screen window, Marke can select a unique title from the app’s English Window menu and check the focused window ID. Duplicate titles, unavailable screen titles and custom menus can limit this fallback. It does not move windows between Spaces.
+
+Run `bash packaging/macos/test-window-switcher.sh` in a graphical session. It tests filtering, keyboard handling and overlapping windows locally without installing a global keyboard tap. Run `MARKE_TEST_SPACES=1 bash packaging/macos/test-window-switcher.sh` on an idle desktop to test switching between two temporary full-screen Spaces and a normal window. To check cross-app behavior manually, open two windows of one app, cover one, minimize another window and hide a different app. Verify both covered and covering windows appear in active mode, then select the minimized and hidden windows in the wider mode.
 
 
 ## Installing from the disk image

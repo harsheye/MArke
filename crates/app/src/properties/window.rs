@@ -47,6 +47,12 @@ pub(crate) fn open(
             .ok()
     });
     let bounds = start_bounds(source.as_ref(), cx);
+    #[cfg(marke_intents)]
+    let from_background = cx.windows().is_empty() && cx.graphical_environment().is_none();
+    #[cfg(marke_intents)]
+    if from_background {
+        cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+    }
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -78,6 +84,10 @@ pub(crate) fn open(
             cx.new(|cx| Properties::new(services, targets, window, cx))
         },
     );
+    #[cfg(marke_intents)]
+    if from_background && opened.is_err() {
+        cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+    }
     match opened {
         Ok(handle) => Some(handle),
         Err(err) => {

@@ -379,10 +379,11 @@ fn app_main(mut args: Args) {
     }
     // Even probing a launch path for archives can prompt for protected folders.
     #[cfg(target_os = "macos")]
-    let introduce_access = platform::macos::access::needs_intro(
-        args.background || args.embedding || args.quit,
-        args.window_bench().is_some(),
-    );
+    let introduce_access = (!cfg!(marke_intents) || platform::macos::access::root())
+        && platform::macos::access::needs_intro(
+            args.background || args.embedding || args.quit,
+            args.window_bench().is_some(),
+        );
     #[cfg(not(target_os = "macos"))]
     let introduce_access = false;
     if !introduce_access {
@@ -541,6 +542,12 @@ fn app_main(mut args: Args) {
     let app = application()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::Explicit);
+    #[cfg(marke_intents)]
+    let app = if background && !platform::macos::access::root() {
+        app.with_windowing(gpui::WindowingRequest::Headless)
+    } else {
+        app
+    };
     #[cfg(marke_intents)]
     platform::macos::intents::install_viewer();
     let launch = move |cx: &mut App| {
@@ -710,12 +717,26 @@ fn app_main(mut args: Args) {
         }
         let benchmarking = bench.is_some();
         finish_first::init(services.clone(), cx);
-        // The packaged Mac app owns the global Quick Search shortcut until Quit.
+        // Only an enabled login service stays resident after the last window closes.
         #[cfg(marke_intents)]
-        let quick_search = !benchmarking && !platform::macos::access::root();
+        let mac_session = !benchmarking && !platform::macos::access::root();
         #[cfg(not(marke_intents))]
-        let quick_search = false;
-        if !quick_search {
+        let mac_session = false;
+        #[cfg(marke_intents)]
+        if mac_session {
+            // Native search and switcher panels never count as GPUI windows.
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    if platform::macos::intents::login_status() == 1 {
+                        cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+                    } else {
+                        update_quiet::quit(update_quiet::QuitReason::User, cx);
+                    }
+                }
+            })
+            .detach();
+        }
+        if !mac_session {
             quit_with_last_window(resident, cx);
         }
         if !background && bench.is_none() {

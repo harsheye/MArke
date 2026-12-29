@@ -594,12 +594,78 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["quick search", "universal search", "search bar", "shortcut"]),
     #[cfg(marke_intents)]
     Row::new(
+        (P::General, G::GeneralQuickSearch, 30),
+        "mac-quick-glass-style",
+        "Quick Search appearance",
+        general::quick_search_glass_style,
+    )
+    .sub()
+    .words(&["glass", "liquid", "ui", "theme", "appearance", "pill", "quick search"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 35),
+        "mac-quick-layout",
+        "Quick Search layout",
+        general::quick_search_layout,
+    )
+    .sub()
+    .words(&["quick search", "list", "tiles", "grid", "layout", "preview"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 40),
+        "mac-quick-compact-empty",
+        "Hide empty results panel",
+        general::quick_search_compact_empty,
+    )
+    .sub()
+    .words(&["empty", "compact", "hide", "nothing", "quick search"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 45),
+        "mac-quick-previews",
+        "Show image & video thumbnails in Quick Search",
+        general::quick_search_previews,
+    )
+    .sub()
+    .words(&["thumbnail", "preview", "image", "video", "quick search"])
+    .holds(on_off!(mac_quick_previews)),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 50),
+        "mac-clipboard-enabled",
+        "Clipboard history & CopyQ search",
+        general::quick_search_clipboard_enabled,
+    )
+    .sub()
+    .words(&["clipboard", "copyq", "history", "paste", "pin", "quick search"])
+    .holds(on_off!(mac_clipboard_enabled)),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 60),
+        "mac-clipboard-limit",
+        "Clipboard history limit",
+        general::quick_search_clipboard_limit,
+    )
+    .sub()
+    .words(&["clipboard", "limit", "history", "max", "items"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::GeneralQuickSearch, 70),
+        "mac-win-e-enabled",
+        "Open Marke with ⌘E (Win+E)",
+        general::quick_search_win_e,
+    )
+    .sub()
+    .words(&["win+e", "windows+e", "cmd+e", "finder", "open", "shortcut"])
+    .holds(on_off!(mac_win_e_enabled)),
+    #[cfg(marke_intents)]
+    Row::new(
         (P::General, G::Startup, 10),
         "mac-login",
         "settings.mac_login",
         startup::mac_login,
     )
-    .words(&["start at login", "background", "quick search", "startup", "autostart"]),
+    .words(&["start at login", "service", "background", "quick search", "startup", "autostart"]),
     #[cfg(marke_intents)]
     Row::new(
         (P::General, G::Startup, 15),

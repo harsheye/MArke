@@ -108,6 +108,9 @@ static NET_SERVICES: parking_lot::RwLock<Vec<Arc<IndexService>>> =
 /// Weak: turning global search off drops the service, and with it this.
 static LOCAL_SERVICE: parking_lot::RwLock<Weak<IndexService>> =
     parking_lot::RwLock::new(Weak::new());
+#[cfg(target_os = "macos")]
+static MAC_SCOPE: parking_lot::RwLock<Option<crate::platform::macos::spotlight::Scope>> =
+    parking_lot::RwLock::new(None);
 
 /// Everything below `dir` from the index of the drive or network location it is in, handed to
 /// `found` as found, so a search there doesn't walk all of it (#563); `None` when no current
@@ -575,6 +578,25 @@ impl GlobalSearch {
     fn publish_services(&self) {
         *NET_SERVICES.write() = self.net.iter().filter_map(|n| n.service.clone()).collect();
         *LOCAL_SERVICE.write() = self.service.as_ref().map_or_default(Arc::downgrade);
+        #[cfg(target_os = "macos")]
+        {
+            let mut excluded = self.excluded.clone();
+            if let Some(cache) = self.cache.as_deref().and_then(|p| p.parent()) {
+                excluded.push(cache.to_owned());
+            }
+            *MAC_SCOPE.write() = Some(crate::platform::macos::spotlight::Scope {
+                roots: without_skipped(self.mac_folders.clone(), &self.skipped_drives)
+                    .into_iter()
+                    .filter(|p| !self.unavailable_folders.contains(p))
+                    .collect(),
+                ids: self.mac_ids.clone(),
+                rules: arke_core::index::BuildRules {
+                    excluded,
+                    skip_build_dirs: self.skip_build_dirs,
+                    ..Default::default()
+                },
+            });
+        }
     }
 
     /// Start indexing a network location. If not opened yet this session (NAS may be asleep), read
@@ -845,6 +867,11 @@ impl GlobalSearch {
                     if let Some((scope, term, _)) = &mut spotlight {
                         scope.supplement(term, &mut found, limit, &flag);
                     }
+                    if found.exact.len() < limit
+                        && let Some(mut scope) = MAC_SCOPE.read().clone()
+                    {
+                        scope.supplement_live(&query, &mut found, limit, &flag);
+                    }
                     found
                 };
                 let _ = tx.send(found);
@@ -1071,6 +1098,8 @@ fn query_indexes(
     };
     let mut exact = pass(NameMatch::Exact)?;
     let parsed = iq::Query::parse(query, clock);
+    #[cfg(all(target_os = "macos", marke_intents))]
+    crate::platform::macos::intents::supplement_apps(&parsed, &mut exact, limit, cancel);
     // Plain multiword queries keep ordinary filename matches and add matching
     // directories even when the terms are separated by several levels.
     #[cfg(target_os = "macos")]
@@ -1174,9 +1203,20 @@ pub(crate) fn search_published(
         net: &net,
         history: crate::search_history::published_for_search(),
     };
-    query_indexes(&indexes, query, limit, false, cancel)
-        .map(|found| found.exact)
-        .ok_or(NotSearchable::Cancelled)
+    let mut found = query_indexes(&indexes, query, limit, true, cancel)
+        .ok_or(NotSearchable::Cancelled)?;
+    if found.exact.is_empty()
+        && let Some(sim) = found.similar.take()
+    {
+        found.exact = sim;
+    }
+    #[cfg(target_os = "macos")]
+    if found.exact.len() < limit
+        && let Some(mut scope) = MAC_SCOPE.read().clone()
+    {
+        scope.supplement_live(query, &mut found, limit, cancel);
+    }
+    Ok(found.exact)
 }
 
 /// Sets the flag when dropped (a search task dropped before its result arrived).
