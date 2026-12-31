@@ -1,4 +1,83 @@
 import AppKit
+import IOKit.hid
+
+private struct Shortcut: Hashable {
+    let key: Int
+    let flags: UInt64
+    static let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift, .maskControl]
+    static let keys = Dictionary(uniqueKeysWithValues:
+        "a s d f h g z x c v _ b q w e r y t 1 2 3 4 6 5 = 9 7 - 8 0 ] o u [ i p enter l j ' k ; \\ , / n m . tab space ` backspace"
+        .split(separator: " ").enumerated().filter { $0.element != "_" }.map { (String($0.element), $0.offset) })
+        .merging(["left":123, "right":124, "down":125, "up":126, "delete":117,
+                  "home":115, "end":119, "pageup":116, "pagedown":121, "esc":53,
+                  "f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,
+                  "f9":101,"f10":109,"f11":103,"f12":111]) { first, _ in first }
+    static let presets = (["a","s","c","v","x","z","f","p","o","n","t","w","r","l","d","b","i","k","=","-","0","1","2","3","4","5","6","7","8","9"].map {
+        "ctrl+" + $0 + " = cmd+" + $0
+    } + ["s","t","n","w","r","z","b","=","p","f","d","v","g"].map { "ctrl+shift+" + $0 + " = cmd+shift+" + $0 }
+      + ["ctrl+y = cmd+shift+z", "win+tab = cmd+tab", "alt+left = cmd+[", "alt+right = cmd+]",
+         "ctrl+tab = ctrl+tab", "ctrl+shift+tab = ctrl+shift+tab", "f5 = cmd+r",
+         "win+shift+s = cmd+shift+4", "win+l = ctrl+cmd+q",
+         "ctrl+h = cmd+y", "ctrl+j = cmd+shift+j", "ctrl+u = cmd+alt+u",
+         "ctrl+shift+i = cmd+alt+i", "f12 = cmd+alt+i",
+         "ctrl+shift+o = cmd+alt+b", "ctrl+shift+delete = cmd+shift+backspace",
+         "ctrl+g = cmd+g", "ctrl+f5 = cmd+shift+r",
+         "ctrl+f4 = cmd+w", "alt+f4 = cmd+shift+w",
+         "ctrl+left = alt+left", "ctrl+right = alt+right",
+         "ctrl+shift+left = alt+shift+left", "ctrl+shift+right = alt+shift+right",
+         "ctrl+backspace = alt+backspace", "ctrl+delete = alt+delete",
+         "ctrl+home = cmd+home", "ctrl+end = cmd+end"]).joined(separator: "\n")
+
+    static func parse(_ text: String) -> [Shortcut: Shortcut]? {
+        func chord(_ input: String) -> Shortcut? {
+            var parts = input.lowercased().trimmingCharacters(in: .whitespaces).components(separatedBy: "+")
+            guard let name = parts.popLast(), let key = keys[name] else { return nil }
+            var flags = CGEventFlags()
+            for part in parts {
+                let flag: CGEventFlags
+                switch part {
+                case "ctrl": flag = .maskControl
+                case "alt": flag = .maskAlternate
+                case "shift": flag = .maskShift
+                case "win", "cmd": flag = .maskCommand
+                default: return nil
+                }
+                guard !flags.contains(flag) else { return nil }
+                flags.insert(flag)
+            }
+            return Shortcut(key: key, flags: flags.rawValue)
+        }
+        var rules = [Shortcut: Shortcut]()
+        guard text.utf8.count <= 32768 else { return nil }
+        for line in text.components(separatedBy: .newlines) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            let pair = line.components(separatedBy: " = ")
+            guard pair.count == 2, let from = chord(pair[0]), let to = chord(pair[1]),
+                  rules[from] == nil else { return nil }
+            rules[from] = to
+        }
+        return rules
+    }
+}
+
+@MainActor private final class KeyboardPresence {
+    private let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    init() {
+        IOHIDManagerSetDeviceMatching(manager, ["DeviceUsagePage": 1, "DeviceUsage": 6] as CFDictionary)
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    }
+    var detected: Bool {
+        guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return false }
+        return devices.contains { device in
+            func property(_ key: String) -> Any? { IOHIDDeviceGetProperty(device, key as CFString) }
+            guard let transport = property("Transport") as? String,
+                  ["USB", "Bluetooth", "Bluetooth Low Energy"].contains(transport),
+                  let vendor = property("VendorID") as? Int, vendor > 0, vendor != 1452,
+                  property("Built-In") as? Bool != true else { return false }
+            let product = (property("Product") as? String ?? "").lowercased()
+            return !product.contains("virtual") && !product.contains("karabiner")
+        }
+    }
+}
 @preconcurrency import ApplicationServices
 import CoreMedia
 import CoreVideo
@@ -15,8 +94,6 @@ enum SwitchScope: Int {
         }
     }
 
-    // Stage Manager and full-screen Spaces can both hide an open window from
-    // the on-screen compositor list. Neither changes its eligibility.
     func includes(minimized: Bool, hidden: Bool) -> Bool {
         let tier: WindowTier = !minimized && !hidden ? .foreground : .background
         return includes(tier: tier)
@@ -65,8 +142,6 @@ private func isFullScreenAXWindow(_ element: AXUIElement) -> Bool {
     attribute(element, "AXFullScreen") as? Bool == true
 }
 
-// The optional AX bridge gives identical titles and fullscreen frames distinct
-// window IDs. Fall back to public AX metadata if the symbol is unavailable.
 private typealias WindowNumberLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
 private let lookupNumber: WindowNumberLookup? = {
     guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
@@ -140,8 +215,6 @@ struct ScreenWindow {
         return windows.remove(at: i)
     }
 
-    // Stage Manager scales strip thumbnails and omits titles when Screen Recording
-    // is off; match remaining on-screen records by closest aspect ratio.
     static func takeByAspect(_ windows: inout [Self], frame: CGRect?) -> Self? {
         guard !windows.isEmpty else { return nil }
         guard let frame, frame.height > 0 else { return windows.removeFirst() }
@@ -156,8 +229,6 @@ struct ScreenWindow {
     }
 }
 
-// Full-screen apps can expose only the current Space through AXWindows.
-// Read WindowServer's actual full-screen owners, never switch Spaces directly.
 private struct FullScreenSpaces {
     var owners = [CGWindowID: pid_t]()
     var current = Set<CGWindowID>()
@@ -214,8 +285,6 @@ private struct SwitchTarget: @unchecked Sendable {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
         var windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        // AX lists can briefly omit a sibling during a Space transition. Only
-        // reuse an element while the same app still owns that exact window.
         for record in allRecords {
             guard let prior = cached[record.id],
                   !windows.contains(where: { CFEqual($0, prior) }),
@@ -230,8 +299,6 @@ private struct SwitchTarget: @unchecked Sendable {
         remaining.insert(contentsOf: onScreenRecords, at: 0)
         var result = [Self]()
         var claimed = Set<CGWindowID>()
-        // Reserve exact IDs before matching any windows by geometry. In particular,
-        // a minimized window must never be recovered as a second fullscreen tile.
         let numbered = windows.map { window -> (AXUIElement, CGWindowID?) in
             guard !Task.isCancelled else { return (window, nil) }
             AXUIElementSetMessagingTimeout(window, 0.15)
@@ -270,9 +337,6 @@ private struct SwitchTarget: @unchecked Sendable {
                                status: status, element: window, localNumber: nil))
         }
 
-        // Some apps (e.g. Chromium/Brave) omit off-Space Full Screen windows from kAXWindowsAttribute,
-        // or inset their main window beneath menu/tab chrome (e.g. 3440x1359 on a 3440x1440 screen).
-        // Recover them from the compositor window list when their frame matches a display.
         if scope != .off && !hidden && !screenSizes.isEmpty {
             let claimedPreviewIDs = Set(result.compactMap { $0.screen?.id })
             for record in remaining where !claimedPreviewIDs.contains(record.id) {
@@ -294,8 +358,6 @@ private struct SwitchTarget: @unchecked Sendable {
         return result
     }
 
-    // Recover non-placeholder off-Space Desktop windows when macOS AX omits windows
-    // belonging to another Space (for instance when Option-Tab is pressed in Full Screen).
     static func recoverOffSpaceWindows(pid: pid_t, name: String, records: [ScreenWindow],
                                        claimedIDs: Set<CGWindowID>,
                                        screenSizes: [CGSize]) -> [Self] {
@@ -371,8 +433,6 @@ private struct SwitchTarget: @unchecked Sendable {
 
     static func sortTargets(_ targets: inout [Self], frontPid: pid_t?, keyWindowNumber: Int?,
                             recencyLookup: (Self) -> Int) {
-        // Foreground windows first, ordered most recently active first (MRU),
-        // then front-to-back window stacking order.
         targets.sort { a, b in
             if a.tier != b.tier { return a.tier < b.tier }
             let seqA = recencyLookup(a)
@@ -445,8 +505,6 @@ private struct SwitchTarget: @unchecked Sendable {
         }
 
         let screenSizes = NSScreen.screens.map(\.frame.size)
-        // A slow AX server must not hold up every other app or a quick release.
-        // Freeze the list at the deadline so late replies cannot move a tile.
         let (replies, continuation) = AsyncStream<(pid_t, [Self])>.makeStream()
         var pending = [pid_t: (name: String, hidden: Bool)]()
         var workers = [Task<Void, Never>]()
@@ -499,7 +557,6 @@ private struct SwitchTarget: @unchecked Sendable {
                                title: record.title ?? "", frame: record.frame, screen: record,
                                tier: .foreground, status: "Full Screen", element: elements[id], localNumber: nil))
         }
-        // AX focus notifications can lag a Space change or name browser chrome.
         if let front, NSWorkspace.shared.frontmostApplication?.processIdentifier == front,
            let current = spaces.current.first(where: { spaces.owners[$0] == front }),
            spaces.current.filter({ spaces.owners[$0] == front }).count == 1 {
@@ -522,7 +579,6 @@ private struct SwitchTarget: @unchecked Sendable {
 
     @MainActor static var pendingFocus: Task<Void, Never>?
 
-    // Never use the first fullscreen sibling as a substitute for the chosen window.
     static func resolve(_ windows: [AXUIElement], id: CGWindowID?, title: String, frame: CGRect?) -> AXUIElement? {
         if let id, let exact = windows.first(where: { axNumber($0) == id }) { return exact }
         let matches = windows.filter { window in
@@ -533,8 +589,6 @@ private struct SwitchTarget: @unchecked Sendable {
         return matches.count == 1 ? matches[0] : nil
     }
 
-    // AppKit puts the dynamic window list after the last separator. Never
-    // interpret a matching command (e.g. a tab titled "Minimize") as a window.
     static func windowMenuIndex(_ labels: [String], title: String) -> Int? {
         guard !title.isEmpty, let separator = labels.lastIndex(of: "") else { return nil }
         let matches = labels.indices.filter { labels[$0] == title }
@@ -546,7 +600,6 @@ private struct SwitchTarget: @unchecked Sendable {
         func children(_ element: AXUIElement) -> [AXUIElement] {
             attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         }
-        // Re-read the title by ID because the tab may have changed since the grid opened.
         let records = ScreenWindow.inventory(onScreenOnly: false)[pid] ?? []
         guard let record = records.first(where: { $0.id == id }),
               let label = record.title, !label.isEmpty,
@@ -570,11 +623,14 @@ private struct SwitchTarget: @unchecked Sendable {
 
     @MainActor func focus() {
         Self.pendingFocus?.cancel()
-        if let localNumber, let window = NSApp.window(withWindowNumber: localNumber) {
-            NSApp.unhide(nil)
+        if pid == getpid(), let number = localNumber ?? screen.map({ Int($0.id) }),
+           let window = NSApp.window(withWindowNumber: number) {
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            if !NSApp.isActive { NSApp.activate() }
             if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+            window.makeKey()
+            if window.canBecomeMain { window.makeMain() }
             return
         }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
@@ -582,7 +638,6 @@ private struct SwitchTarget: @unchecked Sendable {
         if NSApp.isActive { NSApp.yieldActivation(to: app) }
         let started = ProcessInfo.processInfo.systemUptime
         Self.pendingFocus = Task {
-            // In-process AX calls invoke AppKit directly on the calling thread.
             await applyFocus(app, started: started, isolation: pid == getpid() ? MainActor.shared : nil)
         }
     }
@@ -591,17 +646,32 @@ private struct SwitchTarget: @unchecked Sendable {
                             isolation: isolated (any Actor)?) async {
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, 0.12)
-        // Reassert the exact target while macOS changes Spaces. Stop if the
-        // user switches elsewhere, or the target disappears during transit.
         var target = element
+        // A Space transition is asynchronous. A second activation can send
+        // the user back to the application's previous key window.
+        if let id = screen?.id, status == "Full Screen" || FullScreenSpaces.read().owners[id] == pid {
+            guard !Task.isCancelled else { return }
+            if selectWindowMenu(axApp, id: id) { return }
+            if target.flatMap(axNumber) != id {
+                target = (attribute(axApp, kAXWindowsAttribute) as? [AXUIElement])?.first { axNumber($0) == id }
+            }
+            guard !Task.isCancelled else { return }
+            if let target {
+                AXUIElementSetMessagingTimeout(target, 0.15)
+                let result = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+                if result != .success { NSLog("Fullscreen raise pid %d window %u failed %d", pid, id, result.rawValue) }
+            }
+            await MainActor.run {
+                if !Task.isCancelled && !app.isActive { _ = app.activate(options: []) }
+            }
+            return
+        }
         var triedMenu = false
         var focusedSince: TimeInterval?
         for delay in [0, 80, 160, 260, 350, 400, 450, 450] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
             guard !Task.isCancelled, !app.isTerminated else { return }
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-            // A Space transition may temporarily activate a different app.
-            // Only continue through that handoff in the absence of new input.
             let now = ProcessInfo.processInfo.systemUptime
             if delay > 0 && [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
                 CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < now - started
@@ -664,7 +734,6 @@ private struct SwitchTarget: @unchecked Sendable {
             AXUIElementPerformAction(closeBtn as! AXUIElement, kAXPressAction as CFString)
             return
         }
-        // A missing close button does not authorize quitting sibling windows.
     }
 
     @MainActor func toggleMinimize() {
@@ -714,7 +783,17 @@ private struct SwitchTarget: @unchecked Sendable {
     private let defaults = UserDefaults.standard
     private let modeKey = "MarkeWindowSwitcher"
     private let previewKey = "MarkeWindowPreviews"
+    private lazy var keyboard = KeyboardPresence()
+    private let enabledKey = "MarkeUniversalKeyboard"
+    private let rulesKey = "MarkeUniversalRules"
+    private var rules = [Shortcut: Shortcut]()
+    private var pressed = [Int: Shortcut]()
     private var scope: SwitchScope { SwitchScope(rawValue: defaults.integer(forKey: modeKey)) ?? .off }
+    var receivingEvents: Bool {
+        guard let tap else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
+    var suspended = false
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var panel: NSPanel?
@@ -757,7 +836,9 @@ private struct SwitchTarget: @unchecked Sendable {
         tap = nil
         source = nil
         eaten.removeAll()
-        guard scope != .off, geteuid() != 0, AXIsProcessTrusted() else {
+        pressed.removeAll()
+        rules = defaults.bool(forKey: enabledKey) ? Shortcut.parse(defaults.string(forKey: rulesKey) ?? Shortcut.presets) ?? [:] : [:]
+        guard !suspended, scope != .off || !rules.isEmpty, geteuid() != 0, AXIsProcessTrusted() else {
             return
         }
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) {
@@ -765,7 +846,6 @@ private struct SwitchTarget: @unchecked Sendable {
         }
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
-                // The source is attached only to the main run loop.
                 let handled = MainActor.assumeIsolated { WindowSwitcher.shared.handle(type, event) }
                 return handled ? nil : Unmanaged.passUnretained(event)
             }, userInfo: nil)
@@ -773,7 +853,7 @@ private struct SwitchTarget: @unchecked Sendable {
             source = CFMachPortCreateRunLoopSource(nil, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
-            startFocusWatcher()
+            if scope != .off { startFocusWatcher() }
         }
     }
 
@@ -792,11 +872,11 @@ private struct SwitchTarget: @unchecked Sendable {
         menu.selectItem(at: scope.rawValue)
         let preview = NSButton(checkboxWithTitle: "Show window previews", target: nil, action: nil)
         preview.state = (defaults.object(forKey: previewKey) as? Bool ?? true) ? .on : .off
-        let stack = NSStackView(views: [menu, preview])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.frame = NSRect(x: 0, y: 0, width: 310, height: 58)
-        alert.accessoryView = stack
+        let controls = NSStackView(views: [menu, preview])
+        controls.orientation = .vertical
+        controls.alignment = .leading
+        controls.frame.size = controls.fittingSize
+        alert.accessoryView = controls
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -804,10 +884,73 @@ private struct SwitchTarget: @unchecked Sendable {
         let showPreviews = preview.state == .on
         configure(mode: chosenMode, previews: showPreviews)
         saveHandler?(Int32(chosenMode), showPreviews)
-        guard scope != .off else { return }
+        checkPermissions(showPreviews)
+    }
+
+    func keyboardAction(_ action: UInt8) -> UInt8 {
+        let connected = keyboard.detected
+        if action == 3 {
+            DispatchQueue.main.async { self.editKeyboard() }
+        } else if action == 1 || (action == 2 && connected) {
+            defaults.set(action == 2, forKey: enabledKey)
+            install()
+            NSLog("Universal Keyboard enabled=%d connected=%d receiving=%d", action == 2, connected, receivingEvents)
+            if action == 2 && !suspended && !receivingEvents {
+                DispatchQueue.main.async { self.checkPermissions(false) }
+            }
+        }
+        var state: UInt8 = defaults.bool(forKey: enabledKey) ? 1 : 0
+        if connected { state |= 2 }
+        if receivingEvents && !rules.isEmpty { state |= 4 }
+        if suspended { state |= 8 }
+        return state
+    }
+
+    private func editKeyboard() {
+        let alert = NSAlert()
+        alert.messageText = "Universal Keyboard"
+        let note = NSTextField(wrappingLabelWithString: "Applies to all keyboards while a non-Apple USB or Bluetooth keyboard is connected. Disable overlapping Karabiner rules. Use ctrl, shift, alt, win or cmd and US key names.")
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let editor = NSTextView(frame: NSRect(origin: .zero, size: NSSize(width: 380, height: 180)))
+        editor.isRichText = false
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isVerticallyResizable = true
+        editor.autoresizingMask = [.width]
+        editor.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        editor.string = defaults.string(forKey: rulesKey) ?? Shortcut.presets
+        scroll.documentView = editor
+        let stack = NSStackView(views: [note, scroll])
+        note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: editor.frame.height).isActive = true
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.frame = NSRect(origin: .zero, size: NSSize(width: 400, height: 360))
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        while true {
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let valid = Shortcut.parse(editor.string)
+            if let valid, !valid.isEmpty { break }
+            let error = NSAlert()
+            error.messageText = "Enter unique shortcuts, one per line, like ctrl+s = cmd+s."
+            error.runModal()
+        }
+        defaults.set(editor.string, forKey: rulesKey)
+        if defaults.bool(forKey: enabledKey) {
+            install()
+            if !suspended { checkPermissions(false) }
+        }
+    }
+
+    private func checkPermissions(_ showPreviews: Bool) {
+        guard scope != .off || !rules.isEmpty else { return }
         if tap == nil {
             let notice = NSAlert()
-            notice.messageText = "Option-Tab is unavailable"
+            notice.messageText = "Keyboard shortcuts are unavailable"
             notice.informativeText = geteuid() == 0 ? "Run Marke as your regular user." :
                 "Allow Marke in Privacy & Security → Accessibility. If it’s missing, click + and choose the Marke app selected in Finder. Then reopen Marke or save these settings again."
             if geteuid() != 0 {
@@ -816,7 +959,6 @@ private struct SwitchTarget: @unchecked Sendable {
             }
             if notice.runModal() == .alertFirstButtonReturn, geteuid() != 0,
                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                // Request access only after the user chooses Open Accessibility.
                 let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
                 _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
                 NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
@@ -829,12 +971,27 @@ private struct SwitchTarget: @unchecked Sendable {
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            pressed.removeAll()
             cancel()
             eaten.removeAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        if !rules.isEmpty && (type == .keyDown || type == .keyUp) {
+            let source = Shortcut(key: code, flags: event.flags.intersection(Shortcut.modifiers).rawValue)
+            if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                pressed[code] = nil
+                if let to = rules[source], keyboard.detected { pressed[code] = to }
+            }
+            if let to = pressed[code] {
+                if type == .keyUp { pressed[code] = nil }
+                event.flags = event.flags.subtracting(Shortcut.modifiers).union(CGEventFlags(rawValue: to.flags))
+                event.setIntegerValueField(.keyboardEventKeycode, value: Int64(to.key))
+                return false
+            }
+        }
+        guard session != nil || scope != .off else { return false }
         if type == .keyUp { return eaten.remove(code) != nil }
         if type == .flagsChanged {
             if !event.flags.contains(.maskAlternate) && session != nil { finish() }
@@ -1193,8 +1350,6 @@ private struct SwitchTarget: @unchecked Sendable {
         SwitchTarget.rememberFocus(pid: pid, window: focusedElement(pid))
     }
 
-    // AXWindows can drop every window except the one in the current Space.
-    // Keep handles while they are available, without capturing any images.
     private func cacheSpaceWindows(warmList: Bool = false) {
         windowScan?.cancel()
         let pids = NSWorkspace.shared.runningApplications.filter {
@@ -1204,7 +1359,6 @@ private struct SwitchTarget: @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
             await SwitchTarget.cacheWindows(pids)
-            // Prime the first shortcut with verified window IDs, without capturing previews.
             if warmList, !Task.isCancelled, session == nil {
                 _ = await SwitchTarget.list(scope)
             }
@@ -1298,8 +1452,6 @@ private struct SwitchTarget: @unchecked Sendable {
         }
         guard defaults.bool(forKey: previewKey), CGPreflightScreenCaptureAccess(),
               !imageViews.isEmpty else { return }
-        // Selection changes re-use feeds, but the selected tile always gets a
-        // stream even on pages with more windows than the hardware budget.
         var order = visibleFeedOrder
         if filtered.indices.contains(selection.index), let id = filtered[selection.index].screen?.id {
             order.removeAll { $0 == id }
@@ -1319,8 +1471,6 @@ private struct SwitchTarget: @unchecked Sendable {
                 uniquingKeysWith: { first, _ in first }
             )
             guard !Task.isCancelled else { return }
-            // Desktop-independent streams continue across Spaces whenever the
-            // application and WindowServer supply frames. Never gate on isOnScreen.
             for id in order.prefix(8) where liveFeeds[id] == nil {
                 guard let window = windowsByID[id], window.frame.width > 0, window.frame.height > 0,
                       let view = imageViews[id], let layer = liveLayers[id] else { continue }
@@ -1329,8 +1479,6 @@ private struct SwitchTarget: @unchecked Sendable {
                 liveFeeds[id] = LiveFeed(window: window, config: config, layer: layer, host: view)
             }
             while !Task.isCancelled && !imageViews.isEmpty {
-                // A failed or stalled stream must not freeze the cached preview.
-                // Refresh overflow tiles and streams with no recent frame.
                 for id in order {
                     guard !Task.isCancelled else { return }
                     guard liveFeeds[id]?.recent != true, let window = windowsByID[id],
@@ -1592,6 +1740,11 @@ struct SwitchGrid {
         }
         tiles = result
     }
+}
+
+@MainActor @_cdecl("marke_keyboard")
+func keyboardAction(_ action: UInt8) -> UInt8 {
+    WindowSwitcher.shared.keyboardAction(action)
 }
 
 @MainActor @_cdecl("marke_window_switcher")

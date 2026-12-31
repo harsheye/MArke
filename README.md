@@ -34,7 +34,7 @@ GPU-rendered, written in Rust, one small exe.</p>
 | **Installer** | [arke-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-setup.exe) | [arke-arm64-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64-setup.exe) |
 | **Portable** | [arke.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke.exe) | [arke-arm64.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64.exe) |
 
-Not sure which one? Most PCs are x64.
+Not sure which one? Most PCs are x64. Needs Windows 10 version 1809, Windows Server 2019 or later.
 
 [All releases](https://github.com/Koimsurai/Arke/releases) · [Scoop](#install) · [Linux preview](#linux-preview)
 
@@ -100,6 +100,13 @@ If Arke is useful to you, a ⭐ on GitHub helps other people find it.
   changed ([keyboard guide](docs/keyboard.md)), and it works with screen readers (checked with NVDA).
 
 [All features](docs/features.md) · [Questions and known limitations](docs/faq.md) · [All documentation](docs/README.md) · [Changelog](CHANGELOG.md)
+
+### macOS Features (Marke)
+
+- **Universal Keyboard**: Native replacement for Karabiner-Elements under **Settings > General > Universal Keyboard** with 71 built-in Windows and browser shortcut presets (`Ctrl+A/C/V/S/Z/Y`, `Ctrl+Shift+S`, `Ctrl+H/J/U`, `Ctrl+Shift+I`, `F12`, `Alt+F4`, `Ctrl+F4/F5`, `Win+Shift+S`, `Win+L`, `Ctrl+Left/Right/Backspace/Delete`, `Ctrl+Home/End`, and more). Disabled by default, enabled only when a non-Apple USB or Bluetooth keyboard is detected, with a built-in rule editor for adding custom `key = mapped` shortcuts.
+- **Window Switcher**: Native window selection for smooth fullscreen and cross-Space `Alt+Tab` switching without flicker or focus snap-back.
+- **Quick Search**: Brings running applications forward reliably, restoring minimized windows and switching Spaces when needed.
+- **Instant Folder Sizes**: Fixed near-immediate cache expiry and enabled parallel folder size scans so repeated and large-directory size checks feel instant.
 
 ## Performance
 
@@ -309,5 +316,9 @@ next time you see a double one. The name is also a nod to the Arc browser.
 
 [AGPL-3.0](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), the
 dependencies' license texts in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+You can fork and change Arke. If you publish a modified version, keep the copyright notice, say that
+it is modified, and give it its own name and logo: see [NOTICE](NOTICE) and
+[TRADEMARK.md](TRADEMARK.md).
 
 Copyright © 2026 Koimsurai ([NOTICE](NOTICE))

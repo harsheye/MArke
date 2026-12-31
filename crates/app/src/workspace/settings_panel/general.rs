@@ -1,23 +1,19 @@
-//! Settings › General: the language, how Arke starts and stays in the background (`startup.rs`
-//! draws those), and the settings' own data: the backup and "Reset all" (`reset.rs`). The
-//! portable copy's note heads this page and Integration.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, Context};
-#[cfg(not(target_os = "macos"))]
-use gpui::{div, prelude::*};
-use rust_i18n::t;
+use gpui::{AnyElement, Context, div, prelude::*};
 
-use super::rows::{card, choice, expander};
+use super::rows::{card, choice, expander, readable};
 use super::{Page, SettingsPanel, backup};
 use crate::assets::Icon;
 use crate::settings::Language;
 #[cfg(not(target_os = "macos"))]
 use crate::theme;
 
-/// The languages, the system's first, then those of `arke_lang` in its order. Language names are
-/// written in their own language (`Lang::native`), so every locale shows the same ones.
 pub(super) fn language_options() -> Vec<(Language, Cow<'static, str>)> {
     std::iter::once((Language::System, t!("settings.language_system")))
         .chain(
@@ -43,19 +39,16 @@ pub(super) fn language(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEleme
     )
 }
 
-/// A portable copy writes nothing outside its folder: this says why what would is off (#345).
-/// Only drawn in a portable copy (`registry.rs`).
 #[cfg(not(target_os = "macos"))]
 pub(super) fn portable_note(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     div()
         .px(theme::s_4())
         .text_size(theme::fs_12())
         .text_color(theme::text_subtle())
-        .child(t!("settings.portable").to_string())
+        .child(readable(t!("settings.portable").into_owned()))
         .into_any_element()
 }
 
-/// The settings' backup: export to Downloads, import from a file, and how it went.
 pub(super) fn backup(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let body = backup::backup_body(p.panel.backup.as_ref(), &p.panel.import_input, p.window, cx);
     expander(
@@ -81,6 +74,45 @@ pub(super) fn window_switcher_mode_options() -> Vec<(crate::settings::WindowSwit
 }
 
 #[cfg(marke_intents)]
+pub(super) fn keyboard(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents;
+    let state = intents::keyboard(0);
+    let enabled = state & 1 != 0;
+    let connected = state & 2 != 0;
+    let status = if !connected {
+        "Connect a non-Apple USB or Bluetooth keyboard to activate shortcuts."
+    } else if !enabled {
+        "Keyboard detected. Map Ctrl shortcuts to Mac commands on all keyboards."
+    } else if state & 4 != 0 {
+        "Running on all keyboards while the external keyboard is connected."
+    } else if state & 8 != 0 {
+        "Paused. Start the background service to resume shortcuts."
+    } else {
+        "Unavailable. Check Accessibility permission and save your shortcuts again."
+    };
+    card(
+        Icon::Bolt,
+        Cow::Borrowed("Keyboard shortcuts"),
+        Some(Cow::Borrowed(status)),
+        super::rows::two_controls(
+            super::rows::text_button("mac-keyboard-edit", "Edit shortcuts…", |_, _, cx| {
+                intents::keyboard(3);
+                cx.refresh_windows();
+            }),
+            crate::theme::s_12(),
+            crate::components::Switch::new("mac-keyboard", enabled)
+                .key_stop()
+                .disabled(!connected && !enabled)
+                .on_toggle(|on, _, cx| {
+                    intents::keyboard(if on { 2 } else { 1 });
+                    cx.refresh_windows();
+                })
+                .into_any_element(),
+        ),
+    )
+}
+
+#[cfg(marke_intents)]
 pub(super) fn window_switcher(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     use crate::platform::macos::intents;
     use crate::settings::WindowSwitcherMode;
@@ -88,7 +120,7 @@ pub(super) fn window_switcher(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> A
     let desc = if !cfg!(test) && enabled && !intents::switcher_accessible() {
         "Accessibility permission is needed for Option-Tab. Click Configure… to open Accessibility settings."
     } else {
-        "Option-Tab lists each window separately across desktops, Stage Manager and full-screen Spaces, most recently used first."
+        "Use Option-Tab across desktops and full-screen Spaces."
     };
     card(
         Icon::Window,
@@ -115,7 +147,7 @@ pub(super) fn window_switcher_mode(p: &Page<'_>, _: &mut Context<SettingsPanel>)
     use crate::settings::WindowSwitcherMode;
     super::rows::sub_row_with(
         t!("settings.mac_window_switcher_mode"),
-        Some(Cow::Borrowed("Active includes all open windows except minimized windows and hidden apps. Choose Active + background to include those too.")),
+        Some(Cow::Borrowed("Include minimized windows and hidden apps with Active + background.")),
         choice(
             "mac-window-switcher-mode",
             &[
@@ -141,15 +173,17 @@ pub(super) fn window_switcher_previews(p: &Page<'_>, _: &mut Context<SettingsPan
 }
 
 #[cfg(marke_intents)]
-pub(super) fn quick_search_enabled(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+pub(super) fn quick_search_enabled(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     use crate::platform::macos::intents;
     let active = p.s.mac_quick_enabled && p.s.global_search;
-    let desc = if !p.s.global_search {
-        "Search indexed locations over other apps, even with all Marke windows closed. Turning this on also enables Search this Mac."
+    let desc = if active && intents::ServiceMode::current(cx) == intents::ServiceMode::Stopped {
+        "Start the background service to resume your shortcut."
+    } else if !p.s.global_search {
+        "Search indexed folders from any app. This also enables Search this Mac."
     } else if !cfg!(test) && active && !intents::registered() {
         "Shortcut unavailable. Choose another combination."
     } else {
-        "Search indexed locations over other apps, even with all Marke windows closed. Use ⌘Q to quit."
+        "Open a floating search panel over any app."
     };
     card(
         Icon::Search,
@@ -217,7 +251,7 @@ pub(super) fn quick_search_layout(p: &Page<'_>, _: &mut Context<SettingsPanel>) 
 pub(super) fn quick_search_compact_empty(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     super::rows::sub_row_with(
         Cow::Borrowed("Hide empty results panel"),
-        Some(Cow::Borrowed("Start with the search bar alone. Pinned items appear after four seconds. Press ↓ for recents.")),
+        Some(Cow::Borrowed("Start with the search bar alone when there’s no clipboard history. Press ↓ for recents.")),
         super::rows::switch("mac-quick-compact-empty", p.s.mac_quick_compact_empty, |st| {
             st.mac_quick_compact_empty = !st.mac_quick_compact_empty;
         }),
@@ -237,9 +271,10 @@ pub(super) fn quick_search_previews(p: &Page<'_>, _: &mut Context<SettingsPanel>
 
 #[cfg(marke_intents)]
 pub(super) fn quick_search_clipboard_enabled(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
-    super::rows::sub_row_with(
-        Cow::Borrowed("Clipboard history & CopyQ search"),
-        Some(Cow::Borrowed("Save copied text, links, images, and files locally for instant search, pinning, editing, and pasting.")),
+    card(
+        Icon::Copy,
+        "Clipboard history & CopyQ search",
+        Some(Cow::Borrowed("Save copied items locally. Quick Search shows up to five in All. Press ⌘6 for full clipboard history.")),
         super::rows::switch("mac-clipboard-enabled", p.s.mac_clipboard_enabled, |st| {
             st.mac_clipboard_enabled = !st.mac_clipboard_enabled;
         }),
@@ -250,7 +285,7 @@ pub(super) fn quick_search_clipboard_enabled(p: &Page<'_>, _: &mut Context<Setti
 pub(super) fn quick_search_clipboard_limit(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     super::rows::sub_row_with(
         Cow::Borrowed("Clipboard history limit"),
-        Some(Cow::Borrowed("Maximum unpinned clipboard entries stored on disk (pinned items are always kept).")),
+        Some(Cow::Borrowed("Pinned items are always kept.")),
         choice(
             "mac-clipboard-limit",
             &[
@@ -268,9 +303,10 @@ pub(super) fn quick_search_clipboard_limit(p: &Page<'_>, _: &mut Context<Setting
 
 #[cfg(marke_intents)]
 pub(super) fn quick_search_win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
-    super::rows::sub_row_with(
-        Cow::Borrowed("Open Marke with ⌘E (Win+E)"),
-        Some(Cow::Borrowed("Use ⌘E (Windows+E on external keyboards) globally to open Marke instead of Finder.")),
+    card(
+        Icon::Window,
+        "Open Marke with ⌘E (Win+E)",
+        Some(Cow::Borrowed("Open Marke from any app with ⌘E or Windows+E on an external keyboard.")),
         super::rows::switch("mac-win-e-enabled", p.s.mac_win_e_enabled, |st| {
             st.mac_win_e_enabled = !st.mac_win_e_enabled;
         }),

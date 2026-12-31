@@ -1,30 +1,23 @@
-//! Every Settings row as data: the page and group it is on, where in the group, how its value is
-//! compared with the default and put back, and extra words the search finds it by. The pages are
-//! drawn from this table in its order (`draw_page`), the "modified" bar and the resets read and
-//! copy the values through it (`reset.rs`), and it says which rows hold the user's own data
-//! (favorites, the context menu, shortcuts, search exclusions), which "Reset all" leaves alone.
-//!
-//! The defaults are one `Settings::default()`, made once per thread ([`with_defaults`]); comparing
-//! a row is one field compare, so drawing a page costs microseconds more than before.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
 use std::borrow::Cow;
 
 use gpui::{AnyElement, Context, div, prelude::*};
-use rust_i18n::t;
 
-use super::rows::{group_with, needs};
+use super::rows::{self, group_with, needs};
 use super::{
-    Page, SettingsPanel, about, appearance, arrangement, context_menu, files, general, reset,
-    search, search_page, shortcuts, sorting, startup, tabs_sidebar,
+    Page, SettingsPanel, about, appearance, arrangement, context_menu, files, general,
+    own_commands, reset, search, search_page, shortcuts, sorting, startup, tabs_sidebar,
 };
 use crate::assets::Icon;
-use crate::settings::{HomePart, Settings};
+use crate::settings::{HomePart, Language, NewTabAction, Settings, StartLocation};
 use crate::theme;
 
 use GroupId as G;
 use PageId as P;
 
-/// A page of Settings, in the order the category list shows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PageId {
     General,
@@ -41,21 +34,17 @@ pub(super) enum PageId {
 }
 
 impl PageId {
-    /// Its place in [`PAGES`].
     pub(super) fn ix(self) -> usize {
         PAGES.iter().position(|p| p.id == self).unwrap_or_default()
     }
 }
 
-/// A category: its name (a locale key) and icon.
 pub(super) struct PageDef {
     pub(super) id: PageId,
     pub(super) title: &'static str,
     pub(super) icon: Icon,
 }
 
-/// The categories, in the order the list shows them; a line goes before the last one, which is
-/// about Arke rather than a setting.
 pub(super) const PAGES: [PageDef; 11] = [
     PageDef {
         id: PageId::General,
@@ -114,13 +103,22 @@ pub(super) const PAGES: [PageDef; 11] = [
     },
 ];
 
-/// A group of rows on a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GroupId {
     GeneralNote,
-    GeneralTop,
+    #[cfg(marke_intents)]
+    MacService,
+    #[cfg(marke_intents)]
+    MacKeyboard,
+    #[cfg(marke_intents)]
+    MacSwitcher,
     #[cfg(marke_intents)]
     GeneralQuickSearch,
+    #[cfg(marke_intents)]
+    MacClipboard,
+    #[cfg(marke_intents)]
+    MacIntegration,
+    GeneralTop,
     Startup,
     Data,
     Colors,
@@ -142,6 +140,7 @@ pub(super) enum GroupId {
     Network,
     Ranking,
     Menu,
+    OwnCommands,
     OpenWith,
     Keys,
     IntegrationNote,
@@ -152,25 +151,18 @@ pub(super) enum GroupId {
     AboutAdvanced,
 }
 
-/// How a group is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Look {
-    /// Its rows in one box with hairlines between them, under its heading.
     Boxed,
-    /// Its rows as they are, one under the other: one that draws its own boxes (the "Open with"
-    /// programs, the shortcuts), a header, a note.
     Bare,
 }
 
-/// A group: its page, its heading and note (locale keys), and what it needs to be usable.
 pub(super) struct GroupDef {
     pub(super) id: GroupId,
     pub(super) page: PageId,
     pub(super) title: Option<&'static str>,
     pub(super) note: Option<&'static str>,
     pub(super) look: Look,
-    /// Dimmed, and clicks don't reach it, unless this says it matters (Search's groups need
-    /// "Search this PC").
     pub(super) needs: Option<fn(&Settings) -> bool>,
 }
 
@@ -208,20 +200,52 @@ impl GroupDef {
     }
 }
 
-/// Whether "Search this PC" is on: the rest of the Search page only matters then.
 fn global_search_on(s: &Settings) -> bool {
     s.global_search
 }
 
-/// The groups, page by page, in the order they are drawn.
 pub(super) static GROUPS: &[GroupDef] = &[
     GroupDef::bare(GroupId::GeneralNote, PageId::General),
-    GroupDef::boxed(GroupId::GeneralTop, PageId::General, None),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(
+        GroupId::MacService,
+        PageId::General,
+        Some("settings.mac_service"),
+    ),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(GroupId::MacKeyboard, PageId::General, Some("settings.mac_keyboard")),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(
+        GroupId::MacSwitcher,
+        PageId::General,
+        Some("settings.mac_window_switcher"),
+    ),
     #[cfg(marke_intents)]
     GroupDef::boxed(
         GroupId::GeneralQuickSearch,
         PageId::General,
         Some("settings.mac_quick_search"),
+    ),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(
+        GroupId::MacClipboard,
+        PageId::General,
+        Some("settings.mac_clipboard_group"),
+    ),
+    #[cfg(marke_intents)]
+    GroupDef::boxed(
+        GroupId::MacIntegration,
+        PageId::General,
+        Some("settings.mac_integration_group"),
+    ),
+    GroupDef::boxed(
+        GroupId::GeneralTop,
+        PageId::General,
+        if cfg!(marke_intents) {
+            Some("settings.mac_language_group")
+        } else {
+            None
+        },
     ),
     GroupDef::boxed(
         GroupId::Startup,
@@ -287,8 +311,12 @@ pub(super) static GROUPS: &[GroupDef] = &[
     ),
     GroupDef::boxed(GroupId::SearchTop, PageId::Search, None),
     #[cfg(marke_intents)]
-    GroupDef::boxed(GroupId::QuickSearch, PageId::Search, Some("settings.mac_quick_search"))
-        .needs(global_search_on),
+    GroupDef::boxed(
+        GroupId::QuickSearch,
+        PageId::Search,
+        Some("settings.mac_quick_search"),
+    )
+    .needs(global_search_on),
     GroupDef::boxed(
         GroupId::Index,
         PageId::Search,
@@ -308,21 +336,19 @@ pub(super) static GROUPS: &[GroupDef] = &[
     )
     .note("settings.search_network_desc")
     .needs(global_search_on),
-    // Not behind "Search this PC": the history is kept, and can be turned off, whether or not
-    // the whole-PC search is on (#977).
     GroupDef::boxed(
         GroupId::Ranking,
         PageId::Search,
         Some("settings.search_ranking"),
     ),
     GroupDef::boxed(GroupId::Menu, PageId::ContextMenu, None),
+    GroupDef::bare(GroupId::OwnCommands, PageId::ContextMenu),
     GroupDef::bare(GroupId::OpenWith, PageId::ContextMenu),
     GroupDef::bare(GroupId::Keys, PageId::Shortcuts),
     GroupDef::bare(GroupId::IntegrationNote, PageId::Integration),
     GroupDef::boxed(
         GroupId::WindowsShell,
         PageId::Integration,
-        // Opening folders and the application menu: Windows' there, the desktop's on Linux.
         Some(if cfg!(windows) {
             "settings.group_windows_shell"
         } else {
@@ -343,58 +369,35 @@ pub(super) static GROUPS: &[GroupDef] = &[
     ),
 ];
 
-/// What a row draws.
 pub(super) type Draw = fn(&Page<'_>, &mut Context<SettingsPanel>) -> AnyElement;
 
-/// Whether a row is shown here and now (Windows 11's material, the Start menu row of a copy that
-/// wasn't installed, the portable copy's note).
 pub(super) type Shown = fn(&Page<'_>) -> bool;
 
-/// How a row's setting is compared with its default and put back.
 #[derive(Clone, Copy)]
 pub(super) struct Value {
-    /// Whether the first settings' value differs from the second's (the defaults).
     pub(super) differs: fn(&Settings, &Settings) -> bool,
-    /// Copies the value from the second settings into the first (a reset copies the defaults
-    /// in; an undo, the settings from before).
     pub(super) copy: fn(&mut Settings, &Settings),
-    /// The value in words, as the row shows it ("Off", "1024 bytes"), for "Reset to default".
     pub(super) words: fn(&Settings) -> Cow<'static, str>,
+    report: fn(&Settings) -> Option<String>,
 }
 
-/// What a row holds.
 #[derive(Clone, Copy)]
 pub(super) enum Holds {
-    /// Nothing stored: a button, a status, a link.
     Nothing,
-    /// A setting: marked while it differs from the default, reset by its "↺", "Reset this page"
-    /// and "Reset all".
     Value(Value),
-    /// The user's own lists (favorites, the context menu, the shortcuts, search exclusions):
-    /// "Reset all" keeps them.
-    UserData,
+    UserData(fn(&Settings, &Settings) -> bool),
 }
 
-/// A row of Settings (see the module docs).
 pub(super) struct Row {
-    /// Stable name, unique in the table (also its "↺"'s and bar's selectors).
     pub(super) key: &'static str,
     pub(super) page: PageId,
     pub(super) group: GroupId,
-    /// Its place in the group; the table is kept in this order.
     pub(super) order: u16,
-    /// Drawn under the row before it, in the same card, as one more of its choices.
     pub(super) sub: bool,
-    /// Its name (a locale key), for the resets' words.
     pub(super) title: &'static str,
-    /// More words the search finds it by, besides its name and second line; one that is a locale
-    /// key (`settings.…`) stands for its words in the UI language.
     pub(super) keywords: &'static [&'static str],
     pub(super) holds: Holds,
-    /// Changes Windows itself (registry, shortcuts, what runs at sign-in): "Reset all" leaves it
-    /// alone, so resetting the look doesn't hand folders back to File Explorer.
     pub(super) windows: bool,
-    /// Shown only while this says so; always without it.
     pub(super) shown: Option<Shown>,
     pub(super) draw: Draw,
 }
@@ -446,52 +449,66 @@ impl Row {
         self
     }
 
-    /// The row's value, when it holds a setting.
     pub(super) const fn value(&self) -> Option<Value> {
         match self.holds {
             Holds::Value(value) => Some(value),
-            Holds::Nothing | Holds::UserData => None,
+            Holds::Nothing | Holds::UserData(_) => None,
         }
     }
 
-    /// Whether its setting in `s` differs from the default.
     pub(super) fn modified(&self, s: &Settings) -> bool {
         self.value()
             .is_some_and(|v| with_defaults(|d| (v.differs)(s, d)))
     }
 }
 
-/// A setting compared and copied as it is, `$words` saying its value.
 macro_rules! plain {
     ($field:ident, $words:expr) => {
+        plain!($field, $words, |s| Some(said(s.$field)))
+    };
+    ($field:ident, $words:expr, $report:expr) => {
         Holds::Value(Value {
             differs: |s, d| s.$field != d.$field,
             copy: |to, from| to.$field.clone_from(&from.$field),
             words: $words,
+            report: $report,
         })
     };
 }
 
-/// An on/off setting.
+macro_rules! private {
+    ($field:ident, $words:expr) => {
+        plain!($field, $words, |_| None)
+    };
+}
+
+macro_rules! user_data {
+    ($($field:ident),+) => {
+        Holds::UserData(|s, d| $(s.$field != d.$field)||+)
+    };
+}
+
 macro_rules! on_off {
     ($field:ident) => {
         plain!($field, |s| on_off(s.$field))
     };
 }
 
-/// A part of Home that can be taken off it (#1551): compared with the default and put back on its
-/// own, by the user's own choice (`Settings::home_own_hidden`), whatever the sidebar hides.
 macro_rules! home_part {
     ($part:expr) => {
         Holds::Value(Value {
             differs: |s, d| s.home_own_hidden($part) != d.home_own_hidden($part),
             copy: |to, from| to.set_home_own_hidden($part, from.home_own_hidden($part)),
             words: |s| on_off(!s.home_own_hidden($part)),
+            report: |s| Some(said(!s.home_own_hidden($part))),
         })
     };
 }
 
-/// "On" or "Off".
+fn said<T: Copy + std::fmt::Debug>(value: T) -> String {
+    format!("{value:?}")
+}
+
 pub(super) fn on_off(on: bool) -> Cow<'static, str> {
     if on {
         t!("onboarding.on")
@@ -500,7 +517,6 @@ pub(super) fn on_off(on: bool) -> Cow<'static, str> {
     }
 }
 
-/// The words of `value` among a dropdown's `options`.
 pub(super) fn label_of<T: PartialEq>(
     options: &[(T, Cow<'static, str>)],
     value: &T,
@@ -511,7 +527,6 @@ pub(super) fn label_of<T: PartialEq>(
         .map_or(Cow::Borrowed(""), |(_, label)| label.clone())
 }
 
-/// A command line's words: the line, or "None" while empty.
 fn command_words(line: &str) -> Cow<'static, str> {
     if line.is_empty() {
         t!("settings.value_none")
@@ -520,9 +535,7 @@ fn command_words(line: &str) -> Cow<'static, str> {
     }
 }
 
-/// Every row, page by page and group by group, in the order drawn.
 pub(super) static ROWS: &[Row] = &[
-    // General.
     #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::General, G::GeneralNote, 10),
@@ -531,49 +544,96 @@ pub(super) static ROWS: &[Row] = &[
         general::portable_note,
     )
     .when(|_| crate::paths::is_portable()),
-    Row::new(
-        (P::General, G::GeneralTop, 10),
-        "language",
-        "settings.language",
-        general::language,
-    )
-    .words(&["locale", "translation"])
-    .holds(plain!(language, |s| label_of(
-        &general::language_options(),
-        &s.language
-    ))),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::GeneralTop, 20),
+        (P::General, G::MacService, 5),
+        "mac-service",
+        "settings.mac_service_status",
+        startup::mac_service,
+    )
+    .words(&[
+        "background",
+        "service",
+        "start",
+        "stop",
+        "restart",
+        "running",
+    ]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::MacService, 10),
+        "mac-login",
+        "settings.mac_login",
+        startup::mac_login,
+    )
+    .words(&[
+        "start at login",
+        "service",
+        "background",
+        "quick search",
+        "startup",
+        "autostart",
+    ]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::MacKeyboard, 15),
+        "mac-keyboard",
+        "settings.mac_keyboard",
+        general::keyboard,
+    )
+    .words(&["keyboard", "remap", "ctrl", "shortcuts", "karabiner"]),
+    #[cfg(marke_intents)]
+    Row::new(
+        (P::General, G::MacSwitcher, 20),
         "mac-window-switcher",
         "settings.mac_window_switcher",
         general::window_switcher,
     )
-    .words(&["alt tab", "alt-tab", "option tab", "option-tab", "previews", "switcher"])
+    .words(&[
+        "alt tab",
+        "alt-tab",
+        "option tab",
+        "option-tab",
+        "previews",
+        "switcher",
+    ])
     .holds(plain!(mac_window_switcher, |s| label_of(
         &general::window_switcher_mode_options(),
         &s.mac_window_switcher
     ))),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::GeneralTop, 22),
+        (P::General, G::MacSwitcher, 22),
         "mac-window-switcher-mode",
         "settings.mac_window_switcher_mode",
         general::window_switcher_mode,
     )
     .when(|p| p.s.mac_window_switcher.is_enabled())
     .sub()
-    .words(&["alt tab", "option tab", "foreground", "background", "active", "switcher"]),
+    .words(&[
+        "alt tab",
+        "option tab",
+        "foreground",
+        "background",
+        "active",
+        "switcher",
+    ]),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::GeneralTop, 24),
+        (P::General, G::MacSwitcher, 24),
         "mac-window-previews",
         "settings.mac_window_previews",
         general::window_switcher_previews,
     )
     .when(|p| p.s.mac_window_switcher.is_enabled())
     .sub()
-    .words(&["alt tab", "option tab", "previews", "screen recording", "switcher"])
+    .words(&[
+        "alt tab",
+        "option tab",
+        "previews",
+        "screen recording",
+        "switcher",
+    ])
     .holds(on_off!(mac_window_previews)),
     #[cfg(marke_intents)]
     Row::new(
@@ -582,7 +642,14 @@ pub(super) static ROWS: &[Row] = &[
         "settings.mac_quick_enabled",
         general::quick_search_enabled,
     )
-    .words(&["quick search", "universal search", "search bar", "shortcut", "spotlight", "background"]),
+    .words(&[
+        "quick search",
+        "universal search",
+        "search bar",
+        "shortcut",
+        "spotlight",
+        "background",
+    ]),
     #[cfg(marke_intents)]
     Row::new(
         (P::General, G::GeneralQuickSearch, 20),
@@ -600,7 +667,15 @@ pub(super) static ROWS: &[Row] = &[
         general::quick_search_glass_style,
     )
     .sub()
-    .words(&["glass", "liquid", "ui", "theme", "appearance", "pill", "quick search"]),
+    .words(&[
+        "glass",
+        "liquid",
+        "ui",
+        "theme",
+        "appearance",
+        "pill",
+        "quick search",
+    ]),
     #[cfg(marke_intents)]
     Row::new(
         (P::General, G::GeneralQuickSearch, 35),
@@ -631,17 +706,23 @@ pub(super) static ROWS: &[Row] = &[
     .holds(on_off!(mac_quick_previews)),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::GeneralQuickSearch, 50),
+        (P::General, G::MacClipboard, 10),
         "mac-clipboard-enabled",
         "Clipboard history & CopyQ search",
         general::quick_search_clipboard_enabled,
     )
-    .sub()
-    .words(&["clipboard", "copyq", "history", "paste", "pin", "quick search"])
+    .words(&[
+        "clipboard",
+        "copyq",
+        "history",
+        "paste",
+        "pin",
+        "quick search",
+    ])
     .holds(on_off!(mac_clipboard_enabled)),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::GeneralQuickSearch, 60),
+        (P::General, G::MacClipboard, 20),
         "mac-clipboard-limit",
         "Clipboard history limit",
         general::quick_search_clipboard_limit,
@@ -650,30 +731,43 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["clipboard", "limit", "history", "max", "items"]),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::GeneralQuickSearch, 70),
+        (P::General, G::MacIntegration, 10),
         "mac-win-e-enabled",
         "Open Marke with ⌘E (Win+E)",
         general::quick_search_win_e,
     )
-    .sub()
     .words(&["win+e", "windows+e", "cmd+e", "finder", "open", "shortcut"])
     .holds(on_off!(mac_win_e_enabled)),
     #[cfg(marke_intents)]
     Row::new(
-        (P::General, G::Startup, 10),
-        "mac-login",
-        "settings.mac_login",
-        startup::mac_login,
-    )
-    .words(&["start at login", "service", "background", "quick search", "startup", "autostart"]),
-    #[cfg(marke_intents)]
-    Row::new(
-        (P::General, G::Startup, 15),
+        (P::General, G::MacIntegration, 15),
         "mac-file-viewer",
         "settings.mac_viewer",
         startup::mac_viewer,
     )
-    .words(&["show in folder", "browser", "downloads", "finder", "reveal", "file viewer"]),
+    .words(&[
+        "show in folder",
+        "browser",
+        "downloads",
+        "finder",
+        "reveal",
+        "file viewer",
+    ]),
+    Row::new(
+        (P::General, G::GeneralTop, 10),
+        "language",
+        "settings.language",
+        general::language,
+    )
+    .words(&["locale", "translation"])
+    .holds(plain!(
+        language,
+        |s| label_of(&general::language_options(), &s.language),
+        |s| Some(match s.language {
+            Language::System => "System".to_owned(),
+            Language::Is(lang) => lang.code.to_owned(),
+        })
+    )),
     #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::General, G::Startup, 10),
@@ -716,7 +810,6 @@ pub(super) static ROWS: &[Row] = &[
         reset::reset_all_row,
     )
     .words(&["defaults", "factory"]),
-    // Appearance.
     Row::new(
         (P::Appearance, G::Colors, 10),
         "theme",
@@ -725,7 +818,6 @@ pub(super) static ROWS: &[Row] = &[
     )
     .words(&["dark mode", "light mode"])
     .holds(plain!(theme, |s| appearance::theme_label(s.theme))),
-    // Which dark theme Dark and System use; a setting of its own, reset on its own.
     Row::new(
         (P::Appearance, G::Colors, 20),
         "dark-style",
@@ -733,7 +825,7 @@ pub(super) static ROWS: &[Row] = &[
         appearance::dark_style,
     )
     .sub()
-    .words(&["dark gray", "black"])
+    .words(&["dark gray", "pure black", "oled"])
     .holds(plain!(dark_shade, |s| label_of(
         &appearance::dark_style_options(),
         &s.dark_shade
@@ -748,8 +840,6 @@ pub(super) static ROWS: &[Row] = &[
     .holds(plain!(accent, |s| Cow::Owned(appearance::accent_label(
         s.accent
     )))),
-    // The window background: the material (Windows 11), and the tint as its line, or the card's
-    // own row where there is no material.
     Row::new(
         (P::Appearance, G::Colors, 40),
         "material",
@@ -795,18 +885,57 @@ pub(super) static ROWS: &[Row] = &[
                     |name| Cow::Owned(name.to_string_lossy().into_owned()),
                 )
         },
+        report: |_| None,
     })),
+    Row::new(
+        (P::Appearance, G::Colors, 70),
+        "file-icons",
+        "settings.file_icons",
+        appearance::file_icons,
+    )
+    .words(&["icon theme", "folder icons", "explorer icons", "app icons"])
+    .holds(plain!(file_icons, |s| label_of(
+        &appearance::file_icons_options(),
+        &s.file_icons
+    ))),
     Row::new(
         (P::Appearance, G::Type, 10),
         "font",
         "settings.font",
         appearance::font,
     )
-    .holds(plain!(font, |s| if s.font.is_empty() {
+    .holds(private!(font, |s| if s.font.is_empty() {
         t!("settings.font_default")
     } else {
         Cow::Owned(s.font.clone())
     })),
+    Row::new(
+        (P::Appearance, G::Type, 11),
+        "font-weight",
+        "settings.font_weight",
+        appearance::font_weight,
+    )
+    .sub()
+    .when(appearance::has_text_weights)
+    .words(&["bold", "semibold", "light", "thickness"])
+    .holds(plain!(font_weight, |s| Cow::Owned(
+        s.font_weight.to_string()
+    ))),
+    Row::new(
+        (P::Appearance, G::Type, 12),
+        "text-size",
+        "settings.text_size",
+        appearance::text_size,
+    )
+    .sub()
+    .words(&["font size", "bigger text", "larger"])
+    .holds(plain!(text_size, |s| s.text_size.map_or_else(
+        || t!(
+            "settings.text_size_system",
+            percent = theme::system_text_size_pct()
+        ),
+        |pct| Cow::Owned(format!("{pct}%"))
+    ))),
     Row::new(
         (P::Appearance, G::Type, 20),
         "ui-scale",
@@ -826,8 +955,6 @@ pub(super) static ROWS: &[Row] = &[
         &appearance::density_options(),
         &s.density
     ))),
-    // Where the layout editor and the way back to the built-in arrangement can always be found,
-    // whatever was hidden; the arrangement itself isn't a setting of any row (`layout.rs`).
     Row::new(
         (P::Appearance, G::Type, 40),
         "layout",
@@ -842,7 +969,6 @@ pub(super) static ROWS: &[Row] = &[
         "arrange",
         "customize",
     ]),
-    // Browsing.
     Row::new(
         (P::Browsing, G::Shown, 10),
         "show-hidden",
@@ -892,6 +1018,25 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["settings.network_thumbnails_words"])
     .holds(on_off!(network_thumbnails)),
     Row::new(
+        (P::Browsing, G::Shown, 65),
+        "status-marks",
+        "settings.status_marks",
+        files::status_marks,
+    )
+    .words(&[
+        "git",
+        "svn",
+        "tortoise",
+        "version control",
+        "overlay",
+        "badge",
+        "google drive",
+    ])
+    .holds(on_off!(status_marks)),
+    Row::new((P::Browsing, G::Shown, 67), "tags", "tag.list", files::tags)
+        .words(&["label", "bookmark", "color", "tag.turn_off"])
+        .holds(on_off!(tags_on)),
+    Row::new(
         (P::Browsing, G::Shown, 70),
         "folder-sizes",
         "settings.folder_sizes",
@@ -914,6 +1059,21 @@ pub(super) static ROWS: &[Row] = &[
     .when(|p| p.s.single_click)
     .sub()
     .holds(on_off!(point_to_select)),
+    Row::new(
+        (P::Browsing, G::Clicking, 25),
+        "archives-as-folders",
+        "settings.archives_as_folders",
+        files::archives_as_folders,
+    )
+    .words(&[
+        "zip",
+        "rar",
+        "7z",
+        "winrar",
+        "double click",
+        "default program",
+    ])
+    .holds(on_off!(archives_as_folders)),
     Row::new(
         (P::Browsing, G::Clicking, 30),
         "show-checkboxes",
@@ -978,7 +1138,6 @@ pub(super) static ROWS: &[Row] = &[
         "picture size",
     ])
     .holds(Holds::Value(Value {
-        // The size only counts with icons and photos: Details leaves it where it was.
         differs: |s, d| {
             let view = sorting::DefaultView::of(s);
             view != sorting::DefaultView::of(d)
@@ -996,6 +1155,13 @@ pub(super) static ROWS: &[Row] = &[
             } else {
                 words
             }
+        },
+        report: |s| {
+            let view = said(s.default_view);
+            let size = sorting::DefaultView::of(s)
+                .sized()
+                .then(|| format!(" {:?}", s.default_icon_size));
+            Some(view + size.as_deref().unwrap_or_default())
         },
     })),
     Row::new(
@@ -1048,6 +1214,8 @@ pub(super) static ROWS: &[Row] = &[
             crate::prefs::Col::MOVABLE
                 .iter()
                 .any(|c| c.enabled_in(s) != c.enabled_in(d))
+                || crate::prefs::parse_order(&s.column_order)
+                    != crate::prefs::parse_order(&d.column_order)
         },
         copy: |to, from| {
             for col in crate::prefs::Col::MOVABLE {
@@ -1056,16 +1224,24 @@ pub(super) static ROWS: &[Row] = &[
                     *shown = on;
                 }
             }
+            to.column_order.clone_from(&from.column_order);
         },
         words: |s| {
             Cow::Owned(
-                crate::prefs::Col::MOVABLE
+                crate::prefs::parse_order(&s.column_order)
                     .iter()
                     .filter(|c| c.enabled_in(s))
                     .map(|c| c.label().into_owned())
                     .collect::<Vec<_>>()
                     .join(", "),
             )
+        },
+        report: |s| {
+            let shown = crate::prefs::parse_order(&s.column_order)
+                .into_iter()
+                .filter(|c| c.enabled_in(s))
+                .map(said);
+            Some(shown.collect::<Vec<_>>().join(" "))
         },
     })),
     Row::new(
@@ -1104,7 +1280,6 @@ pub(super) static ROWS: &[Row] = &[
         sorting::group_rows,
     )
     .holds(Holds::Value(Value {
-        // The column only counts while grouped; Off leaves it where it was.
         differs: |s, d| {
             sorting::group_pick_of(s) != sorting::group_pick_of(d)
                 || s.group_folders_own != d.group_folders_own
@@ -1124,6 +1299,14 @@ pub(super) static ROWS: &[Row] = &[
             }
             words
         },
+        report: |s| {
+            let own = if s.group_folders_own {
+                " FoldersOwn"
+            } else {
+                ""
+            };
+            Some(said(sorting::group_pick_of(s)) + own)
+        },
     })),
     Row::new(
         (P::Browsing, G::Details, 50),
@@ -1133,7 +1316,6 @@ pub(super) static ROWS: &[Row] = &[
     )
     .words(&["expand", "tree"])
     .holds(on_off!(details_tree)),
-    // Tabs and windows.
     Row::new(
         (P::TabsWindows, G::Tabs, 10),
         "tabs",
@@ -1145,7 +1327,6 @@ pub(super) static ROWS: &[Row] = &[
         &tabs_sidebar::tab_layout_options(),
         &s.tab_layout
     ))),
-    // On the Tabs card (#471).
     Row::new(
         (P::TabsWindows, G::Tabs, 15),
         "double-click-closes-tab",
@@ -1174,6 +1355,14 @@ pub(super) static ROWS: &[Row] = &[
         &s.new_tab
     ))),
     Row::new(
+        (P::TabsWindows, G::Tabs, 31),
+        "new-tab-folder",
+        "settings.folder_to_open",
+        tabs_sidebar::new_tab_folder,
+    )
+    .sub()
+    .when(|p| p.s.new_tab == NewTabAction::Folder),
+    Row::new(
         (P::TabsWindows, G::Tabs, 40),
         "last-tab",
         "settings.last_tab",
@@ -1195,20 +1384,33 @@ pub(super) static ROWS: &[Row] = &[
         &startup::start_shown(s)
     ))),
     Row::new(
+        (P::TabsWindows, G::Windows, 11),
+        "start-folder",
+        "settings.folder_to_open",
+        startup::start_folder,
+    )
+    .sub()
+    .when(|p| p.s.start_location == StartLocation::Folder),
+    Row::new(
         (P::TabsWindows, G::Windows, 20),
         "single-window",
         "settings.single_window",
         startup::single_window,
     )
     .holds(on_off!(single_window)),
-    // Sidebar and Home.
     Row::new(
         (P::SidebarHome, G::Sidebar, 10),
         "sidebar-peek",
         "settings.sidebar_peek",
         tabs_sidebar::sidebar_peek,
     )
-    .holds(on_off!(sidebar_peek)),
+    .words(&["hover", "edge"])
+    .holds(Holds::Value(Value {
+        differs: |s, d| s.peek_at() != d.peek_at(),
+        copy: |to, from| to.set_peek_at(from.peek_at()),
+        words: |s| label_of(&tabs_sidebar::sidebar_peek_options(), &s.peek_at()),
+        report: |s| Some(said(s.peek_at())),
+    })),
     Row::new(
         (P::SidebarHome, G::Sidebar, 20),
         "sidebar-follow",
@@ -1235,8 +1437,6 @@ pub(super) static ROWS: &[Row] = &[
     )
     .words(&["external", "disk", "usb", "volumes", "media"])
     .holds(on_off!(mac_external)),
-    // The sections shown and their order are arranged in the sidebar itself (`layout.rs`,
-    // R-10): hidden ones come back from its menus, and "Reset all" keeps them as the user's own.
     Row::new(
         (P::SidebarHome, G::Sidebar, 40),
         "recycle-pinned",
@@ -1246,9 +1446,6 @@ pub(super) static ROWS: &[Row] = &[
     .when(|_| !cfg!(target_os = "macos"))
     .words(&["recycle bin", "favorites"])
     .holds(on_off!(recycle_pinned)),
-    // Home and what it shows (#1551): one card, the switch for all of it and one for each part. The
-    // first is the sidebar's own hiding, so "Reset all" keeps it like the other sections'. The
-    // recent files' is the switch it always had, with the same stored value.
     Row::new(
         (P::SidebarHome, G::Sidebar, 42),
         "home-shown",
@@ -1292,7 +1489,6 @@ pub(super) static ROWS: &[Row] = &[
     .sub()
     .words(&["home", "hide", "history", "privacy"])
     .holds(on_off!(home_recent_files)),
-    // File operations.
     #[cfg(target_os = "macos")]
     Row::new(
         (P::FileOps, G::Copy, 5),
@@ -1324,7 +1520,6 @@ pub(super) static ROWS: &[Row] = &[
         "settings.fast_copy",
         files::fast_copy,
     )
-    // Windows' own copy engine is what it stands in for; elsewhere Arke always copies itself.
     .when(|_| cfg!(windows))
     .holds(on_off!(fast_copy)),
     Row::new(
@@ -1348,7 +1543,6 @@ pub(super) static ROWS: &[Row] = &[
         files::fast_recycle,
     )
     .words(&["recycle bin", "delete"])
-    // Stands in for the Recycle Bin's slow shell path; the desktop trash has none to skip.
     .when(|_| cfg!(windows))
     .holds(on_off!(fast_recycle)),
     Row::new(
@@ -1367,7 +1561,6 @@ pub(super) static ROWS: &[Row] = &[
     )
     .words(&["rename"])
     .holds(on_off!(warn_extension_change)),
-    // Search.
     Row::new(
         (P::Search, G::SearchTop, 10),
         "global-search",
@@ -1403,7 +1596,11 @@ pub(super) static ROWS: &[Row] = &[
     )
     .sub()
     .words(&["quick search", "shortcut", "spotlight", "background"])
-    .holds(plain!(mac_quick_key, |s| Cow::Owned(s.mac_quick_key.clone()))),
+    .holds(plain!(
+        mac_quick_key,
+        |s| Cow::Owned(s.mac_quick_key.clone()),
+        |_| None
+    )),
     #[cfg(marke_intents)]
     Row::new(
         (P::Search, G::QuickSearch, 30),
@@ -1455,7 +1652,6 @@ pub(super) static ROWS: &[Row] = &[
         "settings.service",
         search_page::service,
     )
-    // Windows: a service reading the NTFS journal; Linux: one following the disks with fanotify.
     .when(|_| cfg!(windows) || cfg!(target_os = "linux"))
     .words(&["live updates", "usn", "fanotify"]),
     Row::new(
@@ -1464,8 +1660,12 @@ pub(super) static ROWS: &[Row] = &[
         "settings.search_scope",
         search_page::drives,
     )
-    .words(&["exclude", "drives", "indexed folders", "add folders"])
-    .holds(Holds::UserData),
+    .words(&["exclude", "drives", "default", "temp", "cache", "winsxs"])
+    .holds(user_data!(
+        search_skipped_drives,
+        search_excluded,
+        search_defaults_added_back
+    )),
     Row::new(
         (P::Search, G::Network, 10),
         "search-net-auto",
@@ -1481,7 +1681,7 @@ pub(super) static ROWS: &[Row] = &[
         search_page::network_places,
     )
     .when(|_| !cfg!(target_os = "macos"))
-    .holds(Holds::UserData),
+    .holds(user_data!(search_network, search_network_excluded)),
     Row::new(
         (P::Search, G::Ranking, 10),
         "search-history",
@@ -1489,7 +1689,6 @@ pub(super) static ROWS: &[Row] = &[
         search_page::history,
     )
     .holds(on_off!(search_history)),
-    // The other kinds of history Arke keeps, each with a switch of its own (#977).
     Row::new(
         (P::Search, G::Ranking, 20),
         "remember-folders",
@@ -1508,7 +1707,6 @@ pub(super) static ROWS: &[Row] = &[
     .sub()
     .words(&["history", "recent", "palette", "privacy"])
     .holds(on_off!(remember_commands)),
-    // Context menu and keyboard shortcuts: the user's own lists.
     #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::ContextMenu, G::Menu, 5),
@@ -1516,8 +1714,12 @@ pub(super) static ROWS: &[Row] = &[
         "settings.expand_more_options",
         context_menu::expand_more,
     )
-    .words(&["more options", "show more options", "windows menu", "third party"])
-    // Nothing to show in the menu while "More options" is hidden from it.
+    .words(&[
+        "more options",
+        "show more options",
+        "windows menu",
+        "third party",
+    ])
     .when(|p| !p.s.menu_hidden.iter().any(|k| k == "more_options"))
     .holds(on_off!(expand_more_options)),
     Row::new(
@@ -1531,8 +1733,6 @@ pub(super) static ROWS: &[Row] = &[
         &context_menu::copy_path_options(),
         &s.copy_path_style
     ))),
-    // The order of the menus, their lines and what they leave out, arranged on a page of its own
-    // (#1431, #823).
     Row::new(
         (P::ContextMenu, G::Menu, 8),
         "menu-order",
@@ -1540,22 +1740,29 @@ pub(super) static ROWS: &[Row] = &[
         context_menu::customize,
     )
     .words(&["order", "separator", "hide", "reorder", "icons"])
-    .holds(Holds::UserData),
+    .holds(user_data!(menu_layout, menu_hidden, menu_pinned)),
+    Row::new(
+        (P::ContextMenu, G::OwnCommands, 10),
+        "own-commands",
+        "owncmd.title",
+        own_commands::draw,
+    )
+    .words(&["script", "program", "run", "arguments", "command line"])
+    .holds(user_data!(commands)),
     Row::new(
         (P::ContextMenu, G::OpenWith, 10),
         "context-menu",
         "settings.context_menu",
         context_menu::draw,
     )
-    .holds(Holds::UserData),
+    .holds(user_data!(open_with_extra)),
     Row::new(
         (P::Shortcuts, G::Keys, 10),
         "shortcuts",
         "settings.shortcuts",
         shortcuts::draw,
     )
-    .holds(Holds::UserData),
-    // Integration.
+    .holds(user_data!(shortcuts)),
     #[cfg(not(target_os = "macos"))]
     Row::new(
         (P::Integration, G::IntegrationNote, 10),
@@ -1583,7 +1790,6 @@ pub(super) static ROWS: &[Row] = &[
     )
     .sub()
     .windows()
-    // A key and an icon only Windows has.
     .when(|_| cfg!(windows))
     .holds(on_off!(win_e_opens_arke)),
     #[cfg(not(target_os = "macos"))]
@@ -1593,7 +1799,6 @@ pub(super) static ROWS: &[Row] = &[
         startup::START_MENU_TITLE,
         startup::start_menu,
     )
-    // The installer made its own shortcut; Arke's would only duplicate it.
     .when(|_| !crate::update::installed_by_setup())
     .windows()
     .holds(on_off!(start_menu)),
@@ -1604,7 +1809,7 @@ pub(super) static ROWS: &[Row] = &[
         files::external_preview,
     )
     .words(&["space", "quick look", "quicklook", "peek"])
-    .holds(plain!(external_preview, |s| command_words(
+    .holds(private!(external_preview, |s| command_words(
         &s.external_preview
     ))),
     #[cfg(not(target_os = "macos"))]
@@ -1615,9 +1820,8 @@ pub(super) static ROWS: &[Row] = &[
         files::external_preview_switch,
     )
     .sub()
-    // Sent through a Windows named pipe (`external.rs`), which only Windows has.
     .when(|_| cfg!(windows))
-    .holds(plain!(external_preview_switch, |s| command_words(
+    .holds(private!(external_preview_switch, |s| command_words(
         &s.external_preview_switch
     ))),
     Row::new(
@@ -1626,8 +1830,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.external_copy",
         files::external_copy,
     )
-    .holds(plain!(external_copy, |s| command_words(&s.external_copy))),
-    // About and updates.
+    .holds(private!(external_copy, |s| command_words(&s.external_copy))),
     Row::new(
         (P::About, G::AboutHead, 10),
         "about-header",
@@ -1675,7 +1878,6 @@ pub(super) static ROWS: &[Row] = &[
         "update.route",
         about::update_route,
     )
-    // A package manager owns the update (and its route) when the exe lives in its folder.
     .when(|_| crate::update::package_manager().is_none()),
     Row::new(
         (P::About, G::AboutAdvanced, 20),
@@ -1690,27 +1892,21 @@ pub(super) static ROWS: &[Row] = &[
         "uninstall.title",
         about::uninstall,
     )
-    // A portable copy has nothing to uninstall: deleting its folder removes it (#345).
     .when(|_| cfg!(windows) && !crate::paths::is_portable()),
 ];
 
 thread_local! {
-    /// `Settings::default()`, made once: every row compares with it and resets to it.
     static DEFAULTS: Settings = Settings::default();
 }
 
-/// Runs `f` with the default settings.
 pub(super) fn with_defaults<R>(f: impl FnOnce(&Settings) -> R) -> R {
     DEFAULTS.with(f)
 }
 
-/// The row named `key`.
 pub(super) fn find(key: &str) -> Option<&'static Row> {
     ROWS.iter().find(|r| r.key == key)
 }
 
-/// The rows whose setting in `s` differs from the default: on `page`, or on every page but
-/// those that change Windows itself ("Reset all" leaves them, [`Row::windows`]).
 pub(super) fn changed(s: &Settings, page: Option<PageId>) -> Vec<&'static Row> {
     with_defaults(|d| {
         ROWS.iter()
@@ -1720,7 +1916,61 @@ pub(super) fn changed(s: &Settings, page: Option<PageId>) -> Vec<&'static Row> {
     })
 }
 
-/// Copies the settings of `rows` from `from` into `to`.
+const IN_EVERY_REPORT: &[&str] = &[
+    "language",
+    "theme",
+    "material",
+    "file-icons",
+    "density",
+    "default-view",
+    "sort-by",
+    "sort-direction",
+    "folders",
+    "group-rows",
+    "folder-views",
+    "tabs",
+    "start",
+    "global-search",
+];
+
+pub(in crate::workspace) fn report_summary(s: &Settings) -> String {
+    let mut always = Vec::new();
+    let mut changed = Vec::new();
+    with_defaults(|d| {
+        for row in ROWS {
+            let value = match row.holds {
+                Holds::Value(value) => value,
+                Holds::UserData(differs) => {
+                    if differs(s, d) {
+                        changed.push(format!("{} (value left out)", row.key));
+                    }
+                    continue;
+                }
+                Holds::Nothing => continue,
+            };
+            let to = if IN_EVERY_REPORT.contains(&row.key) {
+                &mut always
+            } else if (value.differs)(s, d) {
+                &mut changed
+            } else {
+                continue;
+            };
+            to.push(match (value.report)(s) {
+                Some(said) => format!("{} {said}", row.key),
+                None => format!("{} (value left out)", row.key),
+            });
+        }
+    });
+    if changed.is_empty() {
+        changed.push("nothing".to_owned());
+    }
+    format!(
+        "- {}\n- changed from the defaults: {}\n",
+        always.join(", "),
+        changed.join(", ")
+    )
+}
+
 pub(super) fn copy_rows(rows: &[&'static Row], to: &mut Settings, from: &Settings) {
     for row in rows {
         if let Some(value) = row.value() {
@@ -1729,13 +1979,8 @@ pub(super) fn copy_rows(rows: &[&'static Row], to: &mut Settings, from: &Setting
     }
 }
 
-/// A group's rows put in cards, from each row's sub-row mark and what it drew (`None`: not shown
-/// here). A sub-row joins the card of the row before it, unless that row isn't shown: then it
-/// starts a card of its own (the tint, on Windows 10 where there is no material), and the
-/// sub-rows after it join that.
 fn into_cards<T>(rows: impl IntoIterator<Item = (bool, Option<T>)>) -> Vec<Vec<T>> {
     let mut cards: Vec<Vec<T>> = Vec::new();
-    // Whether the last card is the one a sub-row here belongs to.
     let mut joins = false;
     for (sub, drawn) in rows {
         let Some(drawn) = drawn else {
@@ -1753,8 +1998,6 @@ fn into_cards<T>(rows: impl IntoIterator<Item = (bool, Option<T>)>) -> Vec<Vec<T
     cards
 }
 
-/// Draws page `page`: each of its groups with its rows, in their declared order. A row marked as
-/// a sub-row joins the card of the row before it ([`into_cards`]).
 pub(super) fn draw_page(
     page: PageId,
     p: &Page<'_>,
@@ -1793,8 +2036,6 @@ pub(super) fn draw_page(
     out
 }
 
-/// Draws one row, unless it isn't shown here: the search notes it with its words, and one holding
-/// a setting gets its "modified" bar, its "↺" and its menu (`reset.rs`).
 fn draw_row(
     row: &'static Row,
     p: &Page<'_>,
@@ -1808,7 +2049,9 @@ fn draw_row(
         .map(|_| reset::Mark::new(row, row.modified(p.s), p.panel, cx));
     search::keywords(row.keywords);
     reset::begin(mark.clone());
+    rows::begin_texts(row.key);
     let drawn = (row.draw)(p, cx);
+    rows::end_texts();
     reset::end();
     search::keywords(&[]);
     Some(match mark {
@@ -1828,7 +2071,6 @@ mod tests {
             .expect("every group is listed")
     }
 
-    /// The pages are listed in the order of [`PageId`], so `ix` is the place in the list.
     #[test]
     fn pages_are_in_their_order() {
         for (ix, page) in PAGES.iter().enumerate() {
@@ -1837,9 +2079,6 @@ mod tests {
         assert_eq!(PAGES[PAGES.len() - 1].id, PageId::About);
     }
 
-    /// Each row is on the page of its group, the table runs page by page and group by group in
-    /// the order the groups are listed, with the orders rising in a group, and no key is used
-    /// twice.
     #[test]
     fn rows_are_declared_in_the_order_drawn() {
         let group_at = |id: GroupId| GROUPS.iter().position(|g| g.id == id).unwrap_or(usize::MAX);
@@ -1855,14 +2094,10 @@ mod tests {
             }
             last = Some(at);
         }
-        // Every group of a page comes before the next page's.
         let pages: Vec<usize> = GROUPS.iter().map(|g| g.page.ix()).collect();
         assert!(pages.is_sorted(), "{pages:?}");
     }
 
-    /// The status bar is a row of its own, not a line under "Show check boxes"; What's new hangs
-    /// under the update card, and the route, the settings file and removal are plain rows of
-    /// their own group.
     #[test]
     fn rows_that_read_as_options_of_another_are_placed_on_purpose() {
         let by_key = |key: &str| find(key).expect("the row exists");
@@ -1883,15 +2118,13 @@ mod tests {
         }
     }
 
-    /// Nothing differs from the defaults in the defaults, and copying the defaults into changed
-    /// settings makes each row equal again.
     #[test]
     fn a_reset_puts_every_value_back() {
         let defaults = Settings::default();
         assert!(changed(&defaults, None).is_empty());
         let mut s = Settings {
             show_hidden: true,
-            sort_by: crate::settings::SortBy::Size,
+            sort_by: arke_core::SortColumn::Size,
             theme: crate::settings::ThemeMode::Dark,
             show_created: true,
             external_copy: "copy.exe".to_owned(),
@@ -1920,8 +2153,37 @@ mod tests {
         assert!(changed(&s, None).is_empty());
     }
 
-    /// The theme and the dark style are rows of their own: each is marked and reset on its own,
-    /// and resetting one leaves the other.
+    #[test]
+    fn a_report_has_what_was_changed() {
+        let report = report_summary(&Settings::default());
+        for key in IN_EVERY_REPORT {
+            let row = find(key).expect("the row exists");
+            let value = row.value().expect("it holds a setting");
+            let said = with_defaults(|d| (value.report)(d)).expect("its value isn't private");
+            assert!(report.contains(&format!("{key} {said}")), "{key}: {report}");
+        }
+        assert!(report.ends_with("\n- changed from the defaults: nothing\n"));
+
+        let s = Settings {
+            show_hidden: true,
+            text_size: Some(125),
+            default_view: crate::explorer::ViewMode::Icons,
+            show_created: true,
+            language: Language::of("zh-TW").expect("a language"),
+            ..Settings::default()
+        };
+        let report = report_summary(&s);
+        for said in [
+            "- language zh-TW, theme System,",
+            ", default-view Icons ",
+            "- changed from the defaults: text-size Some(125), show-hidden true, columns ",
+        ] {
+            assert!(report.contains(said), "{said}: {report}");
+        }
+        assert!(report.contains(" Created"), "the columns shown: {report}");
+        assert!(!report.contains("show-extensions"), "as it was: {report}");
+    }
+
     #[test]
     fn theme_and_dark_style_reset_apart() {
         use crate::settings::{DarkShade, ThemeMode};
@@ -1945,8 +2207,6 @@ mod tests {
         assert_eq!(keys(&s), ["theme"]);
     }
 
-    /// The parts of Home are marked and reset one by one (#1551), by the user's own choice: what
-    /// the sidebar hides isn't a change in Home's rows, and the recent files keep their switch.
     #[test]
     fn home_parts_reset_on_their_own() {
         let defaults = Settings::default();
@@ -1970,8 +2230,6 @@ mod tests {
         assert!(!heading.sub && find("home-favorites").is_some_and(|r| r.sub));
     }
 
-    /// A sub-row joins the card of the row before it; when that row isn't shown it starts a card
-    /// of its own, which the sub-rows after it join (the tint on Windows 10, with no material).
     #[test]
     fn a_sub_row_of_a_hidden_row_starts_a_card() {
         assert_eq!(
@@ -1987,15 +2245,12 @@ mod tests {
             ]),
             [vec![1], vec![2, 3]]
         );
-        // A sub-row not shown changes nothing for the next one.
         assert_eq!(
             into_cards([(false, Some(1)), (true, None), (true, Some(2))]),
             [vec![1, 2]]
         );
     }
 
-    /// "Reset all" leaves what changes Windows (opening folders in Arke, Win+E, the Start menu,
-    /// starting at sign-in, running in the background); "Reset this page" on their page doesn't.
     #[test]
     fn reset_all_leaves_windows_integration() {
         let defaults = Settings::default();
@@ -2019,9 +2274,6 @@ mod tests {
         );
     }
 
-    /// "Reset all" leaves the user's own data: the favorites, the context menu, the shortcuts,
-    /// the search exclusions, the window's place and the regions as arranged (the sections, the
-    /// pane bar's and the navigation group's buttons, `layout.rs`) aren't settings of any row.
     #[test]
     fn user_data_is_no_setting() {
         let defaults = Settings::default();
@@ -2057,7 +2309,7 @@ mod tests {
     #[test]
     fn quick_search_round_trip_and_reset() {
         let settings = Settings {
-            mac_quick_enabled: false,
+            mac_quick_enabled: true,
             mac_quick_key: "⌃⌥J".into(),
             mac_quick_folders: false,
             mac_quick_volumes: false,
@@ -2073,14 +2325,12 @@ mod tests {
         assert!(changed(&restored, Some(PageId::Search)).is_empty());
     }
 
-    /// Every value says its words, so "Reset to default" names the default.
     #[test]
     fn every_default_has_words() {
         with_defaults(|d| {
             for row in ROWS {
                 if let Some(value) = row.value() {
                     let words = (value.words)(d);
-                    // The columns' and a background image's defaults are a list and "None".
                     assert!(
                         !words.is_empty(),
                         "{} has no words for its default",
