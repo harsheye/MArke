@@ -638,7 +638,10 @@ private struct SwitchTarget: @unchecked Sendable {
         }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
         if app.isHidden { app.unhide() }
-        if NSApp.isActive { NSApp.yieldActivation(to: app) }
+        if NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+            _ = app.activate(options: [])
+        }
         let started = ProcessInfo.processInfo.systemUptime
         Self.pendingFocus = Task {
             await applyFocus(app, started: started, isolation: pid == getpid() ? MainActor.shared : nil)
