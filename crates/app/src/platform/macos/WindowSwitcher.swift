@@ -651,7 +651,12 @@ private struct SwitchTarget: @unchecked Sendable {
         // the user back to the application's previous key window.
         if let id = screen?.id, status == "Full Screen" || FullScreenSpaces.read().owners[id] == pid {
             guard !Task.isCancelled else { return }
-            if selectWindowMenu(axApp, id: id) { return }
+            if selectWindowMenu(axApp, id: id) {
+                await MainActor.run {
+                    if !Task.isCancelled && !app.isActive { _ = app.activate(options: []) }
+                }
+                return
+            }
             if target.flatMap(axNumber) != id {
                 target = (attribute(axApp, kAXWindowsAttribute) as? [AXUIElement])?.first { axNumber($0) == id }
             }
@@ -694,8 +699,9 @@ private struct SwitchTarget: @unchecked Sendable {
             if target == nil, let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] {
                 target = Self.resolve(windows, id: screen?.id, title: title, frame: frame)
             }
-            if !triedMenu, let id = screen?.id, target == nil || delay >= 160,
-               FullScreenSpaces.read().owners[id] == pid {
+            if !triedMenu, let id = screen?.id,
+               status == "Minimized" || target == nil || delay >= 160,
+               status == "Minimized" || FullScreenSpaces.read().owners[id] == pid {
                 triedMenu = true
                 if selectWindowMenu(axApp, id: id), let focused = focusedElement(pid), axNumber(focused) == id {
                     target = focused
@@ -1393,13 +1399,13 @@ private struct SwitchTarget: @unchecked Sendable {
         config.width = max(2, Int(window.frame.width * scale) & ~1)
         config.height = max(2, Int(window.frame.height * scale) & ~1)
         config.scalesToFit = true
-        if #available(macOS 14.0, *) { config.captureResolution = .best }
+        if #available(macOS 14.0, *) { config.captureResolution = .nominal }
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         if live {
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 24)
-            config.queueDepth = 3
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
+            config.queueDepth = 2
         }
         return config
     }
@@ -1457,7 +1463,7 @@ private struct SwitchTarget: @unchecked Sendable {
             order.removeAll { $0 == id }
             order.insert(id, at: 0)
         }
-        let preferred = Set(order.prefix(8))
+        let preferred = Set(order.prefix(1))
         for (id, feed) in liveFeeds where !preferred.contains(id) {
             feed.stop()
             liveFeeds.removeValue(forKey: id)
@@ -1471,7 +1477,7 @@ private struct SwitchTarget: @unchecked Sendable {
                 uniquingKeysWith: { first, _ in first }
             )
             guard !Task.isCancelled else { return }
-            for id in order.prefix(8) where liveFeeds[id] == nil {
+            for id in order.prefix(1) where liveFeeds[id] == nil {
                 guard let window = windowsByID[id], window.frame.width > 0, window.frame.height > 0,
                       let view = imageViews[id], let layer = liveLayers[id] else { continue }
                 let size = CGSize(width: max(320, view.bounds.width * 2), height: max(200, view.bounds.height * 2))
@@ -1491,7 +1497,7 @@ private struct SwitchTarget: @unchecked Sendable {
                     view.imageScaling = .scaleProportionallyUpOrDown
                     view.image = shot
                 }
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(1000))
             }
         }
     }
