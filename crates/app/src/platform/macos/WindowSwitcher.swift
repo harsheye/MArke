@@ -590,10 +590,14 @@ private struct SwitchTarget: @unchecked Sendable {
     }
 
     static func windowMenuIndex(_ labels: [String], title: String) -> Int? {
-        guard !title.isEmpty, let separator = labels.lastIndex(of: "") else { return nil }
-        let matches = labels.indices.filter { labels[$0] == title }
-        guard matches.count == 1, let index = matches.first, index > separator else { return nil }
-        return index
+        guard let separator = labels.lastIndex(of: "") else { return nil }
+        if !title.isEmpty {
+            let matches = labels.indices.filter { labels[$0] == title }
+            guard matches.count == 1, let index = matches.first, index > separator else { return nil }
+            return index
+        }
+        let trailing = labels.indices.filter { $0 > separator && !labels[$0].isEmpty }
+        return trailing.count == 1 ? trailing.first : nil
     }
 
     private func selectWindowMenu(_ app: AXUIElement, id: CGWindowID) -> Bool {
@@ -601,10 +605,10 @@ private struct SwitchTarget: @unchecked Sendable {
             attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         }
         let records = ScreenWindow.inventory(onScreenOnly: false)[pid] ?? []
-        guard let record = records.first(where: { $0.id == id }),
-              let label = record.title, !label.isEmpty,
-              records.filter({ $0.title == label }).count == 1,
-              let bar = attribute(app, kAXMenuBarAttribute),
+        let record = records.first(where: { $0.id == id })
+        let rawLabel = record?.title ?? ""
+        let label = (!rawLabel.isEmpty && records.filter({ $0.title == rawLabel }).count == 1) ? rawLabel : ""
+        guard let bar = attribute(app, kAXMenuBarAttribute),
               CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
         for entry in children(bar as! AXUIElement) {
             guard attribute(entry, kAXTitleAttribute) as? String == "Window",
@@ -614,7 +618,6 @@ private struct SwitchTarget: @unchecked Sendable {
             guard let index = Self.windowMenuIndex(labels, title: label),
                   attribute(items[index], kAXRoleAttribute) as? String == kAXMenuItemRole,
                   (attribute(items[index], kAXMenuItemCmdCharAttribute) as? String ?? "").isEmpty,
-                  attribute(items[index], kAXTitleAttribute) as? String == label,
                   !Task.isCancelled else { return false }
             return AXUIElementPerformAction(items[index], kAXPressAction as CFString) == .success
         }
