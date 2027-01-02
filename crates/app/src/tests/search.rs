@@ -1,12 +1,11 @@
-//! GPUI tests: searching: the live filter, subfolders, content and the whole computer.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
 use super::*;
 
-/// Stands for a folder's name in a message, to find the text around it.
 const HOLE: &str = "\u{1}";
 
-/// Whether `name` is one the pane's search box goes by. A screen reader names the box by its
-/// placeholder, which says where it searches: this folder, its subfolders, this PC.
 fn is_search_box_name(name: &str) -> bool {
     let plain = [
         format!("{}{FIND_KEY}", t!("filter.placeholder")),
@@ -33,18 +32,14 @@ fn is_search_box_name(name: &str) -> bool {
     })
 }
 
-/// What the placeholders of a folder's box end with: the key "Find in this folder" has by default.
 const FIND_KEY: &str = " (Ctrl+F)";
 
-/// Whether `node` is the pane's search box: a text box named like it, and not the Recycle Bin's
-/// own box, whose name "Search Recycle Bin (Ctrl+F)" reads like "Search %{folder} (Ctrl+F)".
 fn is_search_box(node: &screen::Node<'_>) -> bool {
     node.role() == "TextInput"
         && is_search_box_name(node.label())
         && node.label() != format!("{}{FIND_KEY}", t!("recycle.search_placeholder"))
 }
 
-/// Whether the keyboard is in the pane's search box, as a screen reader finds it.
 pub(super) fn in_search_box(cx: &mut VisualTestContext) -> bool {
     screen::connect(cx);
     screen::Screen::read(cx)
@@ -52,7 +47,6 @@ pub(super) fn in_search_box(cx: &mut VisualTestContext) -> bool {
         .is_some_and(|n| is_search_box(&n))
 }
 
-/// The name a screen reader reads for the pane's search box: its placeholder.
 pub(super) fn search_box_name(cx: &mut VisualTestContext) -> String {
     screen::connect(cx);
     let names: Vec<String> = screen::Screen::read(cx)
@@ -64,8 +58,6 @@ pub(super) fn search_box_name(cx: &mut VisualTestContext) -> String {
     names[0].clone()
 }
 
-/// The condition tokens in the search box, as a screen reader finds them: by their × buttons,
-/// each named after its token.
 pub(super) fn search_tokens(cx: &mut VisualTestContext) -> Vec<String> {
     let message = t!("filter.remove_named", name = HOLE);
     let (before, after) = message
@@ -88,13 +80,8 @@ pub(super) fn search_tokens(cx: &mut VisualTestContext) -> Vec<String> {
         .collect()
 }
 
-/// Whether the keyboard is in the search panel, the control it is on there, and the open filter's
-/// menu with the row it is on.
 pub(super) type PanelRead = (bool, Option<String>, Option<(String, Option<usize>)>);
 
-/// The search panel as a screen reader finds it: whether the keyboard is in it, the name of the
-/// control the keyboard is on there, and the open filter's menu with the row the keyboard is on
-/// (counted from 0). All empty while the panel isn't shown.
 pub(super) fn panel_read(cx: &mut VisualTestContext) -> PanelRead {
     screen::connect(cx);
     let screen = screen::Screen::read(cx);
@@ -121,7 +108,6 @@ pub(super) fn panel_read(cx: &mut VisualTestContext) -> PanelRead {
     (focused.is_some(), on, menu)
 }
 
-/// Whether the search panel is shown.
 pub(super) fn panel_shown(cx: &mut VisualTestContext) -> bool {
     screen::connect(cx);
     let name = t!("search.panel");
@@ -130,7 +116,6 @@ pub(super) fn panel_shown(cx: &mut VisualTestContext) -> bool {
         .any(|n| n.label() == name)
 }
 
-/// The name a screen reader reads for `item` of the search panel.
 pub(super) fn panel_name(item: crate::explorer::scope::PanelItem) -> String {
     use crate::explorer::scope::PanelItem;
     match item {
@@ -144,7 +129,6 @@ pub(super) fn panel_name(item: crate::explorer::scope::PanelItem) -> String {
     }
 }
 
-/// The name of `facet`'s filter: its dropdown's, and its menu's.
 pub(super) fn filter_name(facet: arke_core::index_query::Facet) -> String {
     use arke_core::index_query::Facet;
     match facet {
@@ -152,6 +136,7 @@ pub(super) fn filter_name(facet: arke_core::index_query::Facet) -> String {
         Facet::Size => t!("filter.size"),
         Facet::Date => t!("filter.date"),
         Facet::Content => t!("filter.contents"),
+        Facet::Tag => t!("tag.word"),
     }
     .into_owned()
 }
@@ -177,22 +162,15 @@ fn live_filter_small_and_large_directories(cx: &mut TestAppContext) {
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("bra");
     assert_eq!(view.update(cx, |v, _| view_names(v)), ["bravo.txt"]);
-    // Enter opens the first match.
     cx.simulate_keystrokes("enter");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while shell.opened.lock().is_empty() {
-        assert!(Instant::now() < deadline, "file was not opened");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_shell("file was not opened", || !shell.opened.lock().is_empty());
     assert_eq!(
         shell.opened.lock().as_slice(),
         [PathBuf::from(r"C:\f\bravo.txt")]
     );
-    // Esc clears the filter and restores the full list.
     cx.simulate_keystrokes("escape");
     assert_eq!(view.update(cx, |v, _| view_names(v)).len(), 4);
 
-    // 100k items: filtering runs in the background and the UI returns immediately.
     view.update(cx, |v, cx| {
         v.navigate(PathBuf::from(r"C:\big"), NavKind::New, cx);
     });
@@ -204,7 +182,6 @@ fn live_filter_small_and_large_directories(cx: &mut TestAppContext) {
     wait_until(cx, &view, "background filter", |v| {
         view_names(v) == ["file_099999.txt"]
     });
-    // Down moves focus to the list and selects a result.
     cx.simulate_keystrokes("down");
     assert_eq!(
         view.update(cx, |v, _| selected_name(v)).as_deref(),
@@ -212,7 +189,6 @@ fn live_filter_small_and_large_directories(cx: &mut TestAppContext) {
     );
 }
 
-/// The folder's filter ignores case: "Heronite" finds `heronite#2.0.0#abc.zip` (a Scoop cache).
 #[gpui::test]
 fn live_filter_ignores_case(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -259,13 +235,11 @@ fn search_subfolders_and_open_location(cx: &mut TestAppContext) {
         "{found:?}"
     );
 
-    // Changing only the query doesn't rewalk.
     cx.simulate_input("_g");
     wait_until(cx, &view, "narrowed query", |v| {
         final_hits(v) == [r"src\deep\report_gen.rs"]
     });
 
-    // Down into the list, then Shift+Enter: go to the containing folder and select the item.
     cx.simulate_keystrokes("down shift-enter");
     wait_until(
         cx,
@@ -280,8 +254,6 @@ fn search_subfolders_and_open_location(cx: &mut TestAppContext) {
     });
 }
 
-/// "Select an item when the pointer rests on it" works in the results of "Search subfolders" as it
-/// does in a folder's list (#1275): resting on a hit selects only that hit.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn resting_the_pointer_selects_a_search_hit(cx: &mut TestAppContext) {
@@ -332,8 +304,6 @@ fn resting_the_pointer_selects_a_search_hit(cx: &mut TestAppContext) {
     cx.update(|_, cx| crate::prefs::apply(&crate::settings::Settings::default(), cx));
 }
 
-/// With a permanently hung subfolder, search still streams the results found so far and the UI
-/// stays responsive.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn search_with_hung_subfolder_streams_partial_results(cx: &mut TestAppContext) {
@@ -351,7 +321,6 @@ fn search_with_hung_subfolder_streams_partial_results(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|r| r.searching && r.hits.len() == 1)
     });
-    // Can leave immediately while still searching.
     cx.simulate_keystrokes("escape");
     view.update(cx, |v, _| {
         assert!(!v.search.mode);
@@ -360,8 +329,6 @@ fn search_with_hung_subfolder_streams_partial_results(cx: &mut TestAppContext) {
     fs.release_all();
 }
 
-/// Filter chips write the box text (and read it back); "Contents" searches this folder's files in
-/// the background and in subfolders through the search service, with the matching line.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn filter_chips_and_content_search(cx: &mut TestAppContext) {
@@ -407,7 +374,6 @@ fn filter_chips_and_content_search(cx: &mut TestAppContext) {
         view_names(v) == ["memo.txt"] && !v.content_searching()
     });
 
-    // Subfolders: the service reads the files and keeps the line.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.set_scope(crate::explorer::scope::Scope::Subfolders, cx);
@@ -430,8 +396,6 @@ fn filter_chips_and_content_search(cx: &mut TestAppContext) {
     assert_eq!(lines, ["old invoice 7", "pay the Invoice"]);
 }
 
-/// In a network folder the content search reads several files at once: one slow file doesn't hold
-/// up the others, and matches still show in the folder's order.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "UNC paths")]
 fn network_content_search_reads_files_at_once(cx: &mut TestAppContext) {
@@ -460,7 +424,6 @@ fn network_content_search_reads_files_at_once(cx: &mut TestAppContext) {
     });
 }
 
-/// Content search reads the text inside Word documents and PDFs, in this folder and subfolders.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn content_search_finds_text_inside_documents(cx: &mut TestAppContext) {
@@ -528,7 +491,48 @@ fn content_search_finds_text_inside_documents(cx: &mut TestAppContext) {
     );
 }
 
-/// The search panel shows the keys that choose each scope under its segments (#1033).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_content_search_says_which_files_it_couldnt_search(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\c",
+        vec![dir("sub"), file("broken.docx", 1), file("memo.txt", 1)],
+    );
+    fs.insert_dir(r"C:\c\sub", vec![file("torn.xlsx", 1)]);
+    fs.set_content(r"C:\c\memo.txt", b"the invoice".to_vec());
+    for broken in [r"C:\c\broken.docx", r"C:\c\sub\torn.xlsx"] {
+        fs.set_content(broken, b"PK\x03\x04 and nothing more".to_vec());
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\c");
+    cx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(900.)));
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\c"));
+    super::screen::connect(cx);
+    let says = |cx: &mut VisualTestContext, files: usize| {
+        let note = tn!("info.unsearched", files).into_owned();
+        let screen = super::screen::Screen::read(cx);
+        screen.nodes().any(|node| node.label().contains(&note))
+    };
+    cx.dispatch_action(FocusFilter);
+    cx.simulate_input("invoice");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.toggle_contents(window, cx)));
+    wait_until_ticking(cx, &view, "searched this folder", |v| {
+        view_names(v) == ["memo.txt"] && !v.content_searching()
+    });
+    assert!(says(cx, 1), "one in this folder");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_scope(crate::explorer::scope::Scope::Subfolders, cx);
+            v.keep_filter_focus(window, cx);
+        });
+    });
+    wait_until_ticking(cx, &view, "searched the subfolders", |v| {
+        final_hits(v).len() == 1
+    });
+    assert!(says(cx, 2), "two with the subfolders");
+}
+
 #[gpui::test]
 fn the_search_panel_shows_the_scope_keys(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -547,8 +551,6 @@ fn the_search_panel_shows_the_scope_keys(cx: &mut TestAppContext) {
     assert!(keys.size.width > gpui::px(0.), "{keys:?}");
 }
 
-/// Ctrl+K goes straight to whole-computer search from anywhere, the cursor in the search box and
-/// the typed text kept (#44); Ctrl+Shift+F goes back to subfolders.
 #[gpui::test]
 fn ctrl_k_searches_the_whole_computer(cx: &mut TestAppContext) {
     use crate::explorer::scope::Scope;
@@ -571,7 +573,6 @@ fn ctrl_k_searches_the_whole_computer(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("ctrl-k");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Computer));
-    // Ctrl+F with the cursor already in the box goes back to this folder (#388).
     cx.simulate_keystrokes("ctrl-f");
     view.update(cx, |v, _| {
         assert_eq!(v.scope(), Scope::Here);
@@ -580,8 +581,6 @@ fn ctrl_k_searches_the_whole_computer(cx: &mut TestAppContext) {
     assert!(in_box(cx));
 }
 
-/// #388: Ctrl+F from this PC or subfolders with the cursor in the box (and the scope strip open)
-/// returns to this folder; from the list it only focuses the box and the scope stays.
 #[gpui::test]
 fn ctrl_f_in_the_box_returns_to_this_folder(cx: &mut TestAppContext) {
     use crate::explorer::scope::Scope;
@@ -601,15 +600,12 @@ fn ctrl_f_in_the_box_returns_to_this_folder(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Here));
     assert!(in_box(cx));
-    // Pressed again in this folder: only selects the box's text, the scope stays.
     cx.simulate_keystrokes("ctrl-f");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Here));
-    // Subfolders too.
     cx.simulate_keystrokes("ctrl-shift-f");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Subfolders));
     cx.simulate_keystrokes("ctrl-f");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Here));
-    // From the list: focus the box, scope unchanged.
     cx.simulate_keystrokes("ctrl-k down");
     cx.run_until_parked();
     assert!(!in_box(cx), "Down moved the cursor to the list");
@@ -619,10 +615,6 @@ fn ctrl_f_in_the_box_returns_to_this_folder(cx: &mut TestAppContext) {
     assert!(in_box(cx));
 }
 
-/// Whole-PC search: network locations added by the user have their own index, and their results
-/// merge with local ones. Removing a location drops its results.
-/// Searching file contents below a network location that "this PC" search indexes takes the files
-/// from its index: the share isn't walked again, only the files that qualify are read.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "UNC paths")]
 fn content_search_on_an_indexed_share_uses_the_index(cx: &mut TestAppContext) {
@@ -655,22 +647,21 @@ fn content_search_on_an_indexed_share_uses_the_index(cx: &mut TestAppContext) {
                 |st| {
                     st.global_search = true;
                     st.search_network = vec![PathBuf::from(r"\\nas\share")];
+                    st.folder_sizes = false;
                 },
                 cx,
             );
         });
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !global.update(cx, |g, _| {
-        g.net
-            .iter()
-            .any(|n| n.status.count == Some(4) && n.status.scanning.is_none())
-    }) {
-        assert!(Instant::now() < deadline, "network index not built");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let listed = fs.read_dir_calls();
+    wait(cx, "network index not built", |cx| {
+        global.update(cx, |g, _| {
+            g.net
+                .iter()
+                .any(|n| n.status.count == Some(4) && n.status.scanning.is_none())
+        })
+    });
+    let team = Path::new(r"\\nas\share\team");
+    let listed = fs.listings_of(team);
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("invoice");
     cx.update(|window, cx| {
@@ -683,7 +674,11 @@ fn content_search_on_an_indexed_share_uses_the_index(cx: &mut TestAppContext) {
     wait_until_ticking(cx, &view, "content match from the index", |v| {
         final_hits(v) == [r"team\memo.txt"]
     });
-    assert_eq!(fs.read_dir_calls(), listed, "the share wasn't walked again");
+    assert_eq!(
+        fs.listings_of(team),
+        listed,
+        "the share wasn't walked again"
+    );
 }
 
 #[gpui::test]
@@ -722,7 +717,6 @@ fn whole_computer_search_includes_chosen_network_locations(cx: &mut TestAppConte
     });
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("report");
-    // Into the search panel, End: the last scope (this PC).
     cx.simulate_keystrokes("alt-down");
     cx.simulate_keystrokes("end");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Computer));
@@ -739,12 +733,11 @@ fn whole_computer_search_includes_chosen_network_locations(cx: &mut TestAppConte
         {
             break;
         }
-        let count = global.update(cx, |g, _| g.total_count());
+        let count = global.update(cx, |g, _| g.status.count);
         assert!(Instant::now() < deadline, "not found: {hits:?} {count:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // Removed in settings: network results no longer appear.
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx)
             .update(cx, |s, cx| s.update(|st| st.search_network.clear(), cx));
@@ -765,10 +758,6 @@ fn whole_computer_search_includes_chosen_network_locations(cx: &mut TestAppConte
     }
 }
 
-/// Search box scope: this folder, subfolders, whole PC (index) from the search panel, keeping the
-/// query.
-/// Whole-PC results open with Enter in the default app; Shift+Enter opens the containing folder
-/// and selects the item. Ctrl+T lists only locations, not files.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
@@ -799,11 +788,9 @@ fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
     });
     assert!(!global.update(cx, |g, _| g.enabled()), "off by default");
 
-    // This folder, subfolders, whole PC; the query stays.
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("quarterly");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Here));
-    // Alt+Down goes into the search panel, onto the selected scope; Right selects the next one.
     cx.simulate_keystrokes("alt-down");
     cx.simulate_keystrokes("right");
     wait_until(cx, &view, "nothing found in subfolders", |v| {
@@ -816,13 +803,11 @@ fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
         assert_eq!(v.query, "quarterly");
         assert!(v.search.results.is_none(), "index not enabled yet");
     });
-    // Left goes back, Right forward again; typing goes on into the box, Esc closes the panel.
     cx.simulate_keystrokes("left");
     view.update(cx, |v, _| assert_eq!(v.scope(), Scope::Subfolders));
     cx.simulate_keystrokes("right");
     cx.simulate_keystrokes("escape");
 
-    // Enabled: results appear on their own once the index is built (full paths).
     cx.update(|_, cx| GlobalSearch::enable(cx));
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -836,12 +821,10 @@ fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // Enter opens with the default app.
     cx.simulate_keystrokes("enter");
     let file = PathBuf::from(r"C:\deep\reports\quarterly-report-2026.pdf");
     wait_shell("open file", || shell.opened.lock().contains(&file));
 
-    // Down into the list, Shift+Enter: open the containing folder and select the item.
     cx.simulate_keystrokes("down shift-enter");
     wait_until(cx, &view, "file selected", |v| {
         loaded(r"C:\deep\reports")(v) && selected_names(v) == ["quarterly-report-2026.pdf"]
@@ -855,7 +838,6 @@ fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
         assert!(v.query.is_empty());
     });
 
-    // Ctrl+T doesn't list files.
     cx.simulate_keystrokes("ctrl-t");
     cx.run_until_parked();
     cx.simulate_input("quarterly");
@@ -869,15 +851,15 @@ fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
     );
 }
 
-/// The search panel works from the keyboard: Tab from the box onto the scopes, arrows between
-/// rows, Enter opens a filter's menu and picks, Delete removes the filter, Space switches
-/// Contents (the box takes focus to type), letters go on into the box, Esc closes the panel.
 #[gpui::test]
 fn search_panel_keyboard(cx: &mut TestAppContext) {
     use crate::explorer::scope::{PanelItem, Scope};
     use arke_core::index_query::Facet;
     let fs = FakeFs::new();
-    fs.insert_dir(r"C:\k", vec![file("a.jpg", 1), file("memo.txt", 1)]);
+    fs.insert_dir(
+        r"C:\k",
+        vec![dir("old"), file("a.jpg", 1), file("memo.txt", 1)],
+    );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\k");
     wait_until(cx, &view, "load", loaded(r"C:\k"));
     cx.dispatch_action(FocusFilter);
@@ -891,7 +873,6 @@ fn search_panel_keyboard(cx: &mut TestAppContext) {
     assert_eq!(state(cx), on(PanelItem::Scope(Scope::Here)));
     cx.simulate_keystrokes("down");
     assert_eq!(state(cx), on(PanelItem::Filter(Facet::Type)));
-    // Enter opens the menu on "Any type"; Images is three rows down.
     cx.simulate_keystrokes("enter");
     assert_eq!(state(cx).2, menu(Facet::Type, 0));
     cx.simulate_keystrokes("down down down");
@@ -904,24 +885,25 @@ fn search_panel_keyboard(cx: &mut TestAppContext) {
         "the menu closes, focus stays on its button"
     );
     wait_until(cx, &view, "type filter", |v| view_names(v) == ["a.jpg"]);
-    // Right to Clear filters (shown while a filter is set), Delete on a filter removes it.
     cx.simulate_keystrokes("right right right");
     assert_eq!(state(cx).1, Some(panel_name(PanelItem::ClearFilters)));
     cx.simulate_keystrokes("left left left delete");
     assert!(view.update(cx, |v, _| v.query.is_empty()));
 
-    // Down to Contents (Tab would leave the panel: it is one stop), Space: the box takes focus
-    // inside the empty quotes.
     cx.simulate_keystrokes("down");
     assert_eq!(state(cx).1, Some(panel_name(PanelItem::Contents)));
     cx.simulate_keystrokes("space");
     cx.run_until_parked();
     assert_eq!(view.update(cx, |v, _| v.query.clone()), r#"content:"""#);
     assert!(!state(cx).0, "focus is back in the box");
+    wait_until(cx, &view, "the whole folder", |v| {
+        let mut names = view_names(v);
+        names.sort();
+        names == ["a.jpg", "memo.txt", "old"]
+    });
     cx.simulate_input("memo");
     assert_eq!(view.update(cx, |v, _| v.query.clone()), r#"content:"memo""#);
 
-    // Letters typed in the panel go on into the box; Esc in the panel closes it.
     cx.simulate_keystrokes("alt-down");
     assert!(state(cx).0);
     cx.simulate_keystrokes("x");
@@ -937,8 +919,6 @@ fn search_panel_keyboard(cx: &mut TestAppContext) {
     assert!(!panel_shown(cx), "Esc closes the panel");
 }
 
-/// "This PC" puts the copy the user opens first among same-name results, until the history is
-/// cleared or turned off.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn whole_pc_results_put_what_you_open_first(cx: &mut TestAppContext) {
@@ -980,14 +960,12 @@ fn whole_pc_results_put_what_you_open_first(cx: &mut TestAppContext) {
     wait_until(cx, &view, "all three found", |v| final_hits(v).len() == 3);
     assert_ne!(view.update(cx, |v, _| final_hits(v))[0], deep);
 
-    // Opened once: first.
     cx.update(|_, cx| SearchHistory::record(Path::new(deep), false, cx));
     search(cx);
     wait_until(cx, &view, "the opened one first", |v| {
         final_hits(v).first().map(String::as_str) == Some(deep)
     });
 
-    // Off in settings: ignored (and nothing new is recorded).
     let set_history = |cx: &mut VisualTestContext, on: bool| {
         cx.update(|_, cx| {
             crate::settings::SettingsStore::global(cx)
@@ -1005,7 +983,6 @@ fn whole_pc_results_put_what_you_open_first(cx: &mut TestAppContext) {
         final_hits(v).first().map(String::as_str) == Some(deep)
     });
 
-    // Cleared: back to the plain order.
     cx.update(|_, cx| SearchHistory::global(cx).update(cx, SearchHistory::clear));
     search(cx);
     wait_until(cx, &view, "history cleared", |v| {
@@ -1017,9 +994,6 @@ fn whole_pc_results_put_what_you_open_first(cx: &mut TestAppContext) {
     );
 }
 
-/// While the whole-PC index is built with no finished one (first run, or after an update changed
-/// its format), results found so far say they may be incomplete, and a search that finds
-/// nothing yet shows the indexing state rather than "no matches". Both go once it is built.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn whole_pc_results_say_when_the_index_is_still_being_built(cx: &mut TestAppContext) {
@@ -1028,9 +1002,6 @@ fn whole_pc_results_say_when_the_index_is_still_being_built(cx: &mut TestAppCont
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![]);
     fs.insert_dir(r"C:\a", vec![file("found.txt", 1)]);
-    // The walk hands searches a copy of what it has after a folder is listed, at most every 2 s
-    // (outside arke-core's own tests): C:\b, listed after 2.5 s, publishes C:\a's file. Listed in
-    // this order (even with one walker thread), the hung C:\slow comes last.
     fs.insert_dir(r"C:\b", vec![file("other.txt", 1)]);
     fs.set_delay(r"C:\b", Duration::from_millis(2500));
     fs.insert_dir(r"C:\slow", vec![file("late.txt", 1)]);
@@ -1065,7 +1036,6 @@ fn whole_pc_results_say_when_the_index_is_still_being_built(cx: &mut TestAppCont
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("found");
 
-    // Found so far: listed, marked as possibly incomplete.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         search(cx);
@@ -1083,7 +1053,6 @@ fn whole_pc_results_say_when_the_index_is_still_being_built(cx: &mut TestAppCont
     assert!(parts.contains(&incomplete), "{parts:?}");
     assert!(!building, "results are listed");
 
-    // Not walked yet: the indexing state, not "no matches".
     cx.simulate_keystrokes("backspace backspace backspace backspace backspace");
     cx.simulate_input("late");
     search(cx);
@@ -1097,7 +1066,6 @@ fn whole_pc_results_say_when_the_index_is_still_being_built(cx: &mut TestAppCont
         "nothing listed to mark: {parts:?}"
     );
 
-    // Built: plain results again.
     fs.release_all();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -1117,7 +1085,6 @@ fn whole_pc_results_say_when_the_index_is_still_being_built(cx: &mut TestAppCont
     }
 }
 
-/// When nothing in this folder matches, the empty state offers wider scopes; the query is kept.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn no_filter_match_offers_wider_scopes(cx: &mut TestAppContext) {
@@ -1130,7 +1097,6 @@ fn no_filter_match_offers_wider_scopes(cx: &mut TestAppContext) {
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("needle");
     wait_until(cx, &view, "no filter match", |v| view_names(v).is_empty());
-    // This folder: offers "search subfolders" and "search whole PC"; pressing one switches scope.
     view.update(cx, |v, cx| {
         assert!(v.widen_buttons(cx).is_some());
         v.set_scope(Scope::Subfolders, cx);
@@ -1141,8 +1107,6 @@ fn no_filter_match_offers_wider_scopes(cx: &mut TestAppContext) {
     view.update(cx, |v, _| assert_eq!(v.query, "needle"));
 }
 
-/// A filter's menu closes on a press anywhere outside it, like any menu: blank space in the
-/// panel, another filter (whose menu opens instead) or its own button.
 #[gpui::test]
 fn filter_menu_closes_on_a_press_outside(cx: &mut TestAppContext) {
     use arke_core::index_query::Facet;
@@ -1167,7 +1131,6 @@ fn filter_menu_closes_on_a_press_outside(cx: &mut TestAppContext) {
 
     click(cx, type_button.center());
     assert_eq!(menu(cx), Some(filter_name(Facet::Type)));
-    // Blank space at the panel's top right corner, in its padding.
     click(cx, point(panel.right() - px(24.), panel.top() + px(8.)));
     assert_eq!(menu(cx), None, "blank space in the panel");
     assert!(panel_shown(cx), "the panel stays");
@@ -1182,8 +1145,6 @@ fn filter_menu_closes_on_a_press_outside(cx: &mut TestAppContext) {
     );
     click(cx, size_button.center());
     assert_eq!(menu(cx), None, "its own button closes it");
-    // Also at the button's right end: the measured button is the button itself, not shifted by
-    // its padding (a press there left the menu open).
     click(cx, type_button.center());
     click(
         cx,
@@ -1192,9 +1153,6 @@ fn filter_menu_closes_on_a_press_outside(cx: &mut TestAppContext) {
     assert_eq!(menu(cx), None, "its own button's right end closes it");
 }
 
-/// Tab passes the search panel by, as File Explorer's search box does (#795): a screen reader
-/// user tabbing round reaches the files. Enter in the empty box, or
-/// Alt+Down, moves into the panel instead, and Esc closes it.
 #[gpui::test]
 fn tab_passes_the_search_panel_by(cx: &mut TestAppContext) {
     use crate::explorer::scope::{PanelItem, Scope};
@@ -1209,7 +1167,6 @@ fn tab_passes_the_search_panel_by(cx: &mut TestAppContext) {
     assert!(panel_shown(cx), "the panel shows under the focused box");
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
-    // On to the list is the workspace's part (`sidebar_keys.rs`); this view has none.
     assert!(!panel_read(cx).0, "Tab doesn't stop in the panel");
 
     cx.dispatch_action(FocusFilter);
@@ -1334,7 +1291,7 @@ fn mac_live_smart_query_and_sort(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
     cx.run_until_parked();
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("cmd-k");
     cx.simulate_input("downloaded videos");
     wait_until_ticking(cx, &view, "video in Downloads only", |v| {
         final_hits(v) == [root.join("Downloads/clip.mp4").to_string_lossy()]

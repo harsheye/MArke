@@ -1,10 +1,10 @@
-# Marke for macOS · Local prototype
+# Marke for macOS
 
-Built on Apple silicon with macOS 27.3, Command Line Tools and Cargo 1.100.1. Run from the repository root.
+For a fresh build, use an Apple silicon Mac with full Xcode selected and the Rust toolchain installed. Run these commands from the repository root. The release build uses Cargo’s optimized `release-fast` profile. Omit `--release` for a debug build.
 
 ```sh
 ./packaging/macos/setup-signing.sh  # Once per Mac user for local development
-./packaging/macos/build.sh
+./packaging/macos/build.sh --release
 ./packaging/macos/test.sh
 ./packaging/macos/dmg.sh  # Verify and package the signed app under target/
 open target/Marke.app

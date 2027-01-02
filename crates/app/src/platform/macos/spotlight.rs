@@ -1,5 +1,3 @@
-//! One bounded, cancellable Spotlight filename query on the global search worker.
-//! Results are untrusted hints. Recheck scope, disk identity and metadata before display.
 use super::volumes;
 use arke_core::index::{self, BuildRules, IndexHit};
 use std::{
@@ -63,7 +61,6 @@ fn lookup(roots: &[PathBuf], term: &str, cancel: &AtomicBool) -> Option<Vec<u8>>
             Err(_) => {}
         }
     };
-    // A full pipe or a canceled request must never leave mdfind running.
     if !matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill();
     }
@@ -95,7 +92,6 @@ impl Scope {
                 return None;
             }
         }
-        // Suppress stale paths, aliases escaping the root and symlink substitutions.
         if path.canonicalize().ok()? != path {
             return None;
         }
@@ -153,7 +149,6 @@ impl Scope {
         }
     }
 
-    /// Live fallback for newly created/downloaded/accessed files and natural-language queries.
     pub(crate) fn supplement_live(
         &mut self,
         query: &str,
@@ -171,6 +166,9 @@ impl Scope {
             return;
         }
         let parsed = arke_core::index_query::Query::parse(query, crate::platform::sys::clock());
+        if !parsed.tags.is_empty() {
+            return;
+        }
         let tokens: Vec<String> = parsed
             .text
             .split_whitespace()
@@ -179,7 +177,11 @@ impl Scope {
         let mut seen: HashSet<_> = found.exact.iter().map(|h| h.path.clone()).collect();
         let mut added = Vec::new();
 
-        let matches_parsed = |path: &Path, is_dir: bool, size: u64, modified: Option<std::time::SystemTime>| -> bool {
+        let matches_parsed = |path: &Path,
+                              is_dir: bool,
+                              size: u64,
+                              modified: Option<std::time::SystemTime>|
+         -> bool {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return false;
             };
@@ -194,7 +196,7 @@ impl Scope {
             let mod_secs = modified
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs() as i64);
-            if !parsed.accepts(name, is_dir, size, mod_secs) {
+            if !parsed.accepts(name, is_dir, size, mod_secs) || !parsed.context_matches(path) {
                 return false;
             }
             if !tokens.is_empty() {
@@ -206,10 +208,16 @@ impl Scope {
             true
         };
 
-        // 1. Scan recent files in user folders (Downloads, Desktop, Documents, etc.) within roots.
         let home = crate::platform::paths::home();
         let mut scan_dirs: Vec<PathBuf> = Vec::new();
-        let hot_names = ["Downloads", "Desktop", "Documents", "Pictures", "Movies", "Music"];
+        let hot_names = [
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "Pictures",
+            "Movies",
+            "Music",
+        ];
         for name in hot_names {
             let candidate = home.join(name);
             if self.roots.iter().any(|r| candidate.starts_with(r)) && candidate.is_dir() {
@@ -225,7 +233,9 @@ impl Scope {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.flatten().take(500) {
                 if cancel.load(Ordering::Relaxed) {
                     return;
@@ -249,16 +259,20 @@ impl Scope {
             }
         }
 
-        // 2. If still under limit and there is a text token >= 3 chars, query Spotlight (mdfind).
         if found.exact.len() + added.len() < limit
-            && let Some(term) = tokens.iter().max_by_key(|t| t.len()).filter(|t| t.chars().count() >= 3)
+            && let Some(term) = tokens
+                .iter()
+                .max_by_key(|t| t.len())
+                .filter(|t| t.chars().count() >= 3)
             && let Some(bytes) = lookup(&self.roots, term, cancel)
         {
             for item in bytes.split_inclusive(|b| *b == 0).take(2000) {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let Some(raw) = item.strip_suffix(&[0]) else { break };
+                let Some(raw) = item.strip_suffix(&[0]) else {
+                    break;
+                };
                 let path = Path::new(OsStr::from_bytes(raw));
                 if seen.contains(path) {
                     continue;

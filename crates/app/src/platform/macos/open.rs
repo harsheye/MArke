@@ -27,7 +27,7 @@ pub(crate) fn dispatch(
 ) -> Result<(), ShellError> {
     let file = local(path)?;
     let app = app.map(local).transpose()?;
-    // The native bridge copies both buffers before dispatching to AppKit.
+    // SAFETY: file and optional application C strings live until the bridge copies them.
     unsafe {
         marke_open_item(
             file.as_ptr(),
@@ -44,18 +44,23 @@ pub(crate) fn apps(path: &Path) -> Vec<TypeApp> {
         if id.is_null() || name.is_null() {
             return;
         }
-        // The callback is synchronous and all strings are copied here.
-        unsafe {
-            let apps = &mut *context.cast::<Vec<TypeApp>>();
-            apps.push(TypeApp {
-                id: CStr::from_ptr(id).to_string_lossy().into_owned(),
-                name: CStr::from_ptr(name).to_string_lossy().into_owned(),
-                icon: None,
-            });
-        }
+        // SAFETY: marke_type_apps passes the caller's exclusively borrowed vector synchronously.
+        let apps = unsafe { &mut *context.cast::<Vec<TypeApp>>() };
+        // SAFETY: both non-null arguments are NUL-terminated for the callback duration.
+        let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
+        // SAFETY: copy the callback's NUL-terminated name before returning.
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned();
+        apps.push(TypeApp {
+            id,
+            name,
+            icon: None,
+        });
     }
     let mut apps = Vec::new();
     if let Ok(file) = local(path) {
+        // SAFETY: file and the exclusive vector borrow outlive all synchronous callbacks.
         unsafe { marke_type_apps(file.as_ptr(), std::ptr::from_mut(&mut apps).cast(), push) };
     }
     apps

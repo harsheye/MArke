@@ -1,5 +1,3 @@
-// Integration test for the actual panel and Carbon handler, using an isolated
-// nonactivating application with no browser windows or user index.
 import AppKit
 import Carbon.HIToolbox
 
@@ -28,15 +26,12 @@ func deliver(_ text: String, _ item: SearchAction) { fatalError("Unexpected open
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let search = QuickSearch.shared
-        // Register a process-local pin so idle behavior needs no saved user state.
         UserDefaults.standard.register(defaults: ["MarkeQuickPinnedPaths": ["/System/Applications/Mail.app"]])
         search.install()
         let key = "⌃⌥⇧J"
         search.configure(true, key, 7)
         precondition(search.registered, "Test shortcut unavailable")
         guard !app.isActive && !app.windows.contains(where: { $0.isVisible }) else { exit(2) }
-        // Send a hotkey notification to this test process only. No keystrokes
-        // are injected into the system or other applications.
         var event: EventRef?
         precondition(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed),
             GetCurrentEventTime(), 0, &event) == noErr)
@@ -144,6 +139,37 @@ func deliver(_ text: String, _ item: SearchAction) { fatalError("Unexpected open
         defaults.removePersistentDomain(forName: suite)
         precondition(!QuickHit(path: "/Volumes/Test/file", folder: false).matches(0, 3))
         print("PASS scrollable results, Open With, app actions, type filters, history and volume scope")
+        search.dismissImmediate()
+        for index in 1...7 {
+            ClipboardStore.shared.addCustom(text: "quick-search-fixture clip \(index)", pinned: index == 1)
+        }
+        search.configureExtra(clipboard: true, limit: 200, style: 0, tiles: false, compact: true, previews: true, winE: false)
+        search.toggle()
+        func clips() -> [NSView] {
+            rows.subviews.filter { $0.accessibilityLabel()?.hasPrefix("quick-search-fixture clip") == true }
+        }
+        precondition(clips().count == 5 && rows.subviews.first?.accessibilityLabel() == "quick-search-fixture clip 1")
+        field.stringValue = "quick-search-fixture"
+        search.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        waitUntil(3) { rows.subviews.count == 21 }
+        precondition(clips().count == 5 && rows.subviews[3] === clips().first)
+        precondition(rows.subviews[3].menu(for: click)!.items.contains { $0.title == "Copy to Clipboard" })
+        precondition(!rows.subviews[0].menu(for: click)!.items.contains { $0.title == "Copy to Clipboard" })
+        filters.selectedSegment = 1
+        filters.sendAction(filters.action, to: filters.target)
+        waitUntil(2) { rows.subviews.count == 14 }
+        precondition(clips().isEmpty && rows.subviews.count == 14)
+        filters.selectedSegment = 5
+        filters.sendAction(filters.action, to: filters.target)
+        waitUntil(2) { clips().count == 7 }
+        precondition(clips().count == 7)
+        filters.selectedSegment = 0
+        filters.sendAction(filters.action, to: filters.target)
+        waitUntil(2) { clips().count == 5 }
+        precondition(clips().count == 5)
+        search.configureExtra(clipboard: false, limit: 200, style: 0, tiles: false, compact: true, previews: true, winE: false)
+        precondition(clips().isEmpty)
+        print("PASS clipboard history on open, mixed results, actions, filters and disable")
         search.configure(false, key, 7)
         precondition(!panel.isVisible && !search.registered)
         search.toggle()

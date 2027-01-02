@@ -1,4 +1,6 @@
-//! Shell fallbacks and adapters for the incrementally ported macOS backend.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
 #[cfg(target_os = "macos")]
 use crate::platform::macos;
@@ -13,19 +15,44 @@ use crate::shell::{
     Undo, WindowRef,
 };
 
-/// The operating system's shell.
 #[derive(Default)]
 pub(crate) struct SystemShell;
 
 impl Shell for SystemShell {
     #[cfg(target_os = "macos")]
-    fn recycle_bin(&self, found: &mut dyn FnMut(Vec<crate::shell::RecycledItem>) -> bool) -> Result<(), ShellError> {
-        macos::trash::list(found)
+    fn kept_tags(&self, path: &Path) -> Vec<crate::shell::Mark> {
+        macos::tags::read(path).unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    fn keep_tags(&self, path: &Path, now: &[crate::shell::Mark], ours: &dyn Fn(&str) -> bool) {
+        if let Err(err) = macos::tags::write(path, now, ours) {
+            log::debug!("Tag data kept in the journal only ({err})");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn file_id(&self, path: &Path) -> Option<crate::shell::FileId> {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = path.symlink_metadata().ok()?;
+        Some(crate::shell::FileId {
+            volume: metadata.dev(),
+            item: metadata.ino().into(),
+        })
     }
 
     #[cfg(target_os = "macos")]
-    fn recycle_restore(&self, _: &[crate::shell::RecycledItem], _: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
-        // Finder owns original locations. An empty parent must never be used as a relative path.
+    fn recycle_bin(
+        &self,
+        found: &mut dyn FnMut(Vec<crate::shell::RecycledItem>) -> bool,
+    ) -> Result<usize, ShellError> {
+        macos::trash::list(found).map(|()| 0)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recycle_restore(
+        &self,
+        _: &[crate::shell::RecycledItem],
+        _: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
         Err(ShellError::Unsupported)
     }
 
@@ -49,8 +76,15 @@ impl Shell for SystemShell {
     }
 
     #[cfg(target_os = "macos")]
-    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
-        if !Path::new(id).is_dir() { return Ok(false); }
+    fn open_with_type_app(
+        &self,
+        path: &Path,
+        id: &str,
+        _: Option<arke_core::SortSpec>,
+    ) -> Result<bool, ShellError> {
+        if !Path::new(id).is_dir() {
+            return Ok(false);
+        }
         macos::open::dispatch(path, Some(Path::new(id)), false, false)?;
         Ok(true)
     }
@@ -58,6 +92,48 @@ impl Shell for SystemShell {
     #[cfg(target_os = "macos")]
     fn load_places(&self) -> Vec<Place> {
         macos::places()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recent_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
+        let home = crate::paths::home();
+        let dirs = [
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "Pictures",
+            "Movies",
+            "Music",
+        ];
+        let mut items = Vec::new();
+        for dir_name in dirs {
+            let dir = home.join(dir_name);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(300) {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+                {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let used = meta
+                    .modified()
+                    .or_else(|_| meta.created())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                items.push(crate::home::RecentFile { path, used });
+            }
+        }
+        items.sort_by(|a, b| b.used.cmp(&a.used));
+        items.truncate(limit);
+        items
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -75,7 +151,6 @@ impl Shell for SystemShell {
         Err(ShellError::Unsupported)
     }
 
-    /// Environment variables aren't expanded here: the text stays as written.
     #[cfg(target_os = "macos")]
     fn expand_env(&self, input: &str) -> String {
         macos::expand(input)
@@ -243,7 +318,6 @@ impl Shell for SystemShell {
         false
     }
 
-    /// Not told here, so no path counts as a fixed disk (the cautious answer).
     #[cfg(not(target_os = "macos"))]
     fn is_fixed_disk(&self, _path: &Path) -> bool {
         false
@@ -333,14 +407,11 @@ impl Shell for SystemShell {
         Err(ShellError::Unsupported)
     }
 
-    /// No ANSI code page here: the bytes are read as UTF-8.
     fn decode_ansi(&self, bytes: &[u8]) -> String {
         String::from_utf8_lossy(bytes).into_owned()
     }
 }
 
-/// `time` as `YYYY-MM-DD HH:MM` in UTC (the local time zone isn't read here, as in
-/// `sys::clock`); empty before 1970.
 #[cfg(not(target_os = "macos"))]
 fn utc_text(time: SystemTime) -> String {
     let Some(secs) = time

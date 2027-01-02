@@ -8,9 +8,11 @@ unsafe extern "C" {
 }
 
 pub(crate) fn root() -> bool {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_is_root() }
 }
 pub(crate) fn double_click_interval() -> std::time::Duration {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     std::time::Duration::from_secs_f64(unsafe { marke_double_click_interval() }.clamp(0.25, 2.0))
 }
 
@@ -26,6 +28,7 @@ pub(crate) fn configure(s: &mut Settings, folders: Vec<Folder>, home: bool) {
 }
 
 pub(crate) fn pending_home() -> bool {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_pending_home() }
 }
 
@@ -89,24 +92,34 @@ pub(crate) fn pending() -> Vec<PathBuf> {
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
         PATHS.with_borrow_mut(|v| v.push(std::ffi::OsStr::from_bytes(bytes).into()));
     }
+    // SAFETY: The static callback copies each path within its lifetime.
     unsafe { arke_pending_folders(push) };
     PATHS.take()
 }
 
 pub(crate) fn saved() {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { arke_folders_saved() }
 }
 
 fn bookmark(path: &Path) -> Option<String> {
     extern "C" fn save(context: *mut c_void, data: *const c_char) {
-        // SAFETY: The caller owns this output slot until the bridge returns.
+        if data.is_null() {
+            return;
+        }
+        // SAFETY: the bookmark bridge supplies a NUL-terminated string until save returns.
+        let value = unsafe { CStr::from_ptr(data) }
+            .to_str()
+            .ok()
+            .map(str::to_owned);
+        // SAFETY: the caller owns this output slot until the synchronous bridge returns.
         unsafe {
-            *context.cast::<Option<String>>() =
-                CStr::from_ptr(data).to_str().ok().map(str::to_owned);
+            *context.cast::<Option<String>>() = value;
         }
     }
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut out: Option<String> = None;
+    // SAFETY: The path and exclusive output slot live through the synchronous callback.
     unsafe { arke_folder_bookmark(path.as_ptr(), (&raw mut out).cast(), save) };
     out
 }
@@ -118,12 +131,12 @@ pub(crate) fn restore(path: &Path, data: &str) -> bool {
     ) else {
         return false;
     };
+    // SAFETY: Both C strings remain live until the native lookup returns.
     unsafe { arke_restore_folder(path.as_ptr(), data.as_ptr()) }
 }
 
 pub(crate) struct Folder(PathBuf, Option<String>, Option<String>);
 
-/// Run on the settings or picker worker. Never inspect unchecked home folders.
 pub(crate) fn prepare(paths: Vec<PathBuf>) -> Vec<Folder> {
     let _ = volumes::snapshot();
     paths

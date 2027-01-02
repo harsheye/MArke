@@ -1,8 +1,7 @@
-//! The shared Unix file engine, with Finder's Trash and Arke's progress and conflict UI.
 use crate::shell::{FileOp, OpOutcome, OpProgress, SettledOp, ShellError, Undo};
 use arke_platform::mac_file_ops::{self as file_ops, Bin, Rules, Words};
 use objc2_foundation::{NSFileManager, NSURL};
-use rust_i18n::t;
+
 use std::{
     io,
     path::{Path, PathBuf},
@@ -29,15 +28,12 @@ impl Bin for Trash {
     }
 }
 
-/// The app's words the operations put in failures.
 fn words() -> Words {
     Words {
         into_itself: t!("fail.into_itself").into_owned(),
     }
 }
 
-/// Runs `op`: a copy or move goes under its items' own names, and one whose name is taken is
-/// refused. Background thread.
 pub(crate) fn run(
     op: &FileOp,
     progress: &Arc<OpProgress>,
@@ -46,14 +42,10 @@ pub(crate) fn run(
         !arke_core::fs::is_ui_thread(),
         "file operations must not run on the UI thread"
     );
-    if matches!(op, FileOp::Delete { recycle: false, .. }) {
-        return (Err(ShellError::Unsupported), None);
-    }
     let (result, undo) = file_ops::run_with(op, progress, &Trash, &words(), RULES);
     (result.map_err(ShellError::from), undo)
 }
 
-/// Runs a copy or move whose name conflicts were settled with the user. Background thread.
 pub(crate) fn run_settled(
     op: &SettledOp,
     progress: &Arc<OpProgress>,
@@ -66,12 +58,31 @@ pub(crate) fn run_settled(
     (result.map_err(ShellError::from), undo)
 }
 
-/// Undoes an operation: puts items back (out of the trash for a delete), or takes away the items
-/// it made. Background thread.
 pub(crate) fn undo(undo: &Undo, progress: &Arc<OpProgress>) -> Result<OpOutcome, ShellError> {
     debug_assert!(
         !arke_core::fs::is_ui_thread(),
         "undo must not run on the UI thread"
     );
     file_ops::undo(undo, progress, &Trash, &words()).map_err(ShellError::from)
+}
+
+#[cfg(test)]
+#[test]
+fn mac_trash_failure_leaves_the_source_in_place() {
+    struct Unavailable;
+    impl Bin for Unavailable {
+        fn put(&self, _: &Path) -> io::Result<PathBuf> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("keep");
+    std::fs::write(&path, b"still here").unwrap();
+    let op = FileOp::Delete {
+        paths: vec![path.clone()],
+        recycle: true,
+    };
+    let (result, undo) = file_ops::run_with(&op, &Arc::default(), &Unavailable, &words(), RULES);
+    assert!(result.is_err() && undo.is_none());
+    assert_eq!(std::fs::read(path).unwrap(), b"still here");
 }

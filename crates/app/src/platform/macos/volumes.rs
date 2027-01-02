@@ -445,6 +445,7 @@ mod tests {
             Arc::new(|| true),
             false,
             vec![],
+            Default::default(),
         );
         let svc = IndexService::start(Arc::new(arke_core::fs::RealFs), opts, || {});
         let start = std::time::Instant::now();

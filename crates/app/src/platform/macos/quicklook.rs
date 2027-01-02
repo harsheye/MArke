@@ -1,5 +1,3 @@
-//! The AppKit panel runs on the UI thread. Quick Look thumbnails and PDF pages
-//! run on Arke's existing media workers, with no GPUI state crossing the bridge.
 use crate::shell::PdfRender;
 use arke_core::thumbs::Thumbnail;
 use std::{
@@ -55,16 +53,20 @@ fn bitmap(path: &Path, max: (u32, u32), page: Option<u32>) -> Option<PdfRender> 
     let mut size = [0u32; 2];
     // SAFETY: the bridge bounds the output by w*h RGBA pixels and writes two
     // dimensions synchronously. Thumbnail requests always use a square bound.
-    let pages = unsafe {
-        match page {
-            Some(p) => arke_pdf(name.as_ptr(), p, w, h, rgba.as_mut_ptr(), size.as_mut_ptr()),
-            None => u32::from(arke_thumbnail(
+    let pages = match page {
+        // SAFETY: both output buffers cover the requested bounded PDF dimensions.
+        Some(p) => unsafe {
+            arke_pdf(name.as_ptr(), p, w, h, rgba.as_mut_ptr(), size.as_mut_ptr())
+        },
+        // SAFETY: the square thumbnail fits the allocated rectangle and size pair.
+        None => u32::from(unsafe {
+            arke_thumbnail(
                 name.as_ptr(),
                 w.min(h),
                 rgba.as_mut_ptr(),
                 size.as_mut_ptr(),
-            )),
-        }
+            )
+        }),
     };
     let [width, height] = size;
     if pages == 0 || width == 0 || width > w || height == 0 || height > h {

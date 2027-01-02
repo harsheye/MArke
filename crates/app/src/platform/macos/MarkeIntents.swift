@@ -86,12 +86,29 @@ private let teamSigned: Bool = {
         refresh()
     }
 
-    @objc private func refresh() { item.isVisible = loginStatus() == 1 }
+    var sessionOverride: Bool? { didSet { refresh() } }
+    @objc private func refresh() { item.isVisible = sessionOverride ?? (loginStatus() == 1) }
     func menuNeedsUpdate(_ menu: NSMenu) { search.isEnabled = QuickSearch.shared.enabled }
     @objc private func openMarke() { deliver("home", .activate) }
     @objc private func find() { quickSearch() }
     @objc private func switcher() { switcherOptions() }
     @objc private func quit() { deliver("quit", .quit) }
+}
+
+@MainActor @_cdecl("marke_service_shortcuts")
+func serviceShortcuts() -> UInt8 {
+    var flags: UInt8 = 0
+    if QuickSearch.shared.registered { flags |= 1 }
+    if WindowSwitcher.shared.receivingEvents { flags |= 2 }
+    if QuickSearch.shared.launcherRegistered { flags |= 4 }
+    return flags
+}
+
+@MainActor @_cdecl("marke_service_mode")
+func serviceMode(_ mode: Int32) {
+    guard geteuid() != 0 else { return }
+    ServiceMenu.shared.sessionOverride = mode == 0 ? nil : mode > 0
+    WindowSwitcher.shared.suspended = mode < 0
 }
 
 @MainActor @_cdecl("marke_start")
@@ -145,7 +162,6 @@ func options() {
     }
 }
 
-// 0 = wait, 1 = clear, 2 = refresh, 3 = only refresh on revision change.
 @MainActor @_cdecl("marke_state")
 func state() -> Int32 {
     if busy || Date() < retry { return 0 }
@@ -210,8 +226,6 @@ func sync(_ json: UnsafePointer<CChar>?) {
     }
 }
 
-// Spotlight can ask for matches while filling the action's entity parameter.
-// Only IDs issued by this running process resolve to paths.
 struct MarkeItem: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Marke Item"
     static let defaultQuery = MarkeQuery()
@@ -275,8 +289,6 @@ struct OpenMarkeItem: AppIntent {
     }
 }
 
-// macOS sends 'misc'/'mvis' when another app asks the file viewer to
-// highlight a download. These requests never run the downloaded file.
 @MainActor private final class FileViewer: NSObject {
     static let shared = FileViewer()
     static let key = "NSFileViewer"
@@ -285,7 +297,6 @@ struct OpenMarkeItem: AppIntent {
 
     func install() {
         guard geteuid() != 0 else { return }
-        // NSWorkspace also sends 'aevt'/'odoc' with bookmark descriptors.
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(reveal(_:reply:)),
             forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEOpenDocuments))
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(reveal(_:reply:)),
@@ -311,8 +322,6 @@ struct OpenMarkeItem: AppIntent {
             guard let url = resolved,
                   url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { return }
             let path = url.standardizedFileURL
-            // Open directory documents directly. Explicit Show in Finder events
-            // still select the directory in its parent.
             if event.eventID == AEEventID(kAEOpenDocuments),
                (try? path.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                 deliver(path.path, .folder)

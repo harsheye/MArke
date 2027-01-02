@@ -1,5 +1,3 @@
-//! Darwin returns metadata for a batch of directory entries in one syscall.
-//! Only directories need names. Never open file contents or follow symlinks.
 use crate::fs::SizeItem;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -20,8 +18,6 @@ const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
     | libc::ATTR_CMN_FILEID;
 const FILE: u32 = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE;
 
-// getattrlistbulk packs fields on four-byte boundaries in attribute order.
-// Directory and file attributes share the tail following the common fields.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 struct Header {
@@ -46,7 +42,6 @@ fn decode(row: &[u8], seen: &mut HashSet<u64>) -> Option<SizeItem> {
     let tail = row.get(size_of::<Header>()..)?;
     match h.kind {
         1 => {
-            // VREG
             if returned[3] & FILE != FILE {
                 return None;
             }
@@ -58,7 +53,6 @@ fn decode(row: &[u8], seen: &mut HashSet<u64>) -> Option<SizeItem> {
             Some(SizeItem::File(bytes))
         }
         2 => {
-            // VDIR
             if returned[2] & libc::ATTR_DIR_MOUNTSTATUS == 0 {
                 return None;
             }

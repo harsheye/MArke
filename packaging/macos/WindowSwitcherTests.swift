@@ -80,7 +80,6 @@ import AppKit
         precondition(ScreenWindow.take(&frames, frame: rect.offsetBy(dx: 1, dy: 0), title: "")?.id == 1)
         precondition(ScreenWindow.take(&frames, frame: rect, title: "B") == nil)
 
-        // Two completely overlapping windows should both count as foreground on-screen.
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
@@ -95,21 +94,17 @@ import AppKit
         precondition(targets.count == 2 && targets.allSatisfy { $0.tier == .foreground })
         precondition(Set(targets.compactMap { $0.screen?.id }).count == 2)
 
-        // Stage Manager strip windows have scaled thumbnail frames and nil titles without Screen Recording;
-        // missing screen records must never exclude the second window.
         let stripThumb = CGRect(x: 15, y: 400, width: 144, height: 90)
         let stripTargets = SwitchTarget.collect(pid: getpid(), name: "Test", hidden: false,
                                                 onScreenRecords: [ScreenWindow(id: 33, frame: stripThumb, rank: 3, title: nil)],
                                                 scope: .active, numberFor: { _ in nil })
         precondition(stripTargets.count == 2 && stripTargets.compactMap { $0.screen?.id } == [33])
 
-        // Off-Space windows are just as active as windows on the current desktop.
         for mode in [SwitchScope.active, .all] {
             let staged = SwitchTarget.collect(pid: getpid(), name: "Test", hidden: false,
                                               onScreenRecords: [], scope: mode)
             precondition(staged.count == 2 && staged.allSatisfy { $0.tier == .foreground })
         }
-        // Two identical frames and titles must resolve independently, even in reverse AX order.
         let elements = targets.compactMap { $0.element }
         for item in targets {
             guard let id = item.screen?.id, let element = item.element else { preconditionFailure() }
@@ -124,15 +119,12 @@ import AppKit
             precondition(recent.first?.screen?.id == item.screen?.id)
         }
 
-        // Hidden apps are excluded in active mode and marked Hidden in active + background mode.
         precondition(SwitchTarget.collect(pid: getpid(), name: "Test", hidden: true,
                                           onScreenRecords: [], scope: .active).isEmpty)
         let hiddenTargets = SwitchTarget.collect(pid: getpid(), name: "Test", hidden: true,
                                                  onScreenRecords: [], scope: .all)
         precondition(hiddenTargets.count == 2 && hiddenTargets.allSatisfy { $0.tier == .background && $0.status == "Hidden" })
 
-        // When triggered inside a Full Screen app's Space, off-Space non-minimized Desktop windows
-        // are still surfaced in active foreground mode so you can switch out anywhere across Spaces.
         let fsCrossWindow = SwitchTarget.collect(
             pid: getpid(), name: "Test", hidden: false,
             onScreenRecords: [],
@@ -145,8 +137,6 @@ import AppKit
         precondition(fsCrossWindow.count == 2 && fsCrossWindow.allSatisfy { $0.tier == .foreground && $0.status.isEmpty })
         precondition(Set(fsCrossWindow.compactMap { $0.screen?.id }) == [77, 78])
 
-        // Off-Space full-screen records matching a display size or inset below browser/menu chrome
-        // (e.g. Brave Full Screen omitted from AX) are recovered into active foreground mode.
         let displaySize = CGSize(width: 3440, height: 1440)
         let recoveredFS = SwitchTarget.collect(
             pid: 999999, name: "Brave", hidden: false,
@@ -159,7 +149,6 @@ import AppKit
         )
         precondition(recoveredFS.count == 1 && recoveredFS[0].tier == .foreground && recoveredFS[0].status == "Full Screen" && recoveredFS[0].screen?.id == 99)
 
-        // A single application can have multiple full-screen windows in separate Spaces.
         let fullRecords = [CGWindowID(120), 121].map {
             ScreenWindow(id: $0, frame: CGRect(origin: .zero, size: displaySize), rank: 1, title: "Same")
         }
@@ -194,8 +183,6 @@ import AppKit
         )
         precondition(offSpaceRecovered.count == 1 && offSpaceRecovered[0].screen?.id == 114 && offSpaceRecovered[0].status.isEmpty)
 
-        // Most-recently-active sorting orders foreground targets strictly by MRU sequence,
-        // falling back to window rank when unvisited, while keeping background windows after foreground.
         var sorted = [
             SwitchTarget(pid: 10, name: "Older", title: "A", frame: nil,
                          screen: ScreenWindow(id: 10, frame: rect, rank: 1, title: "A"),
@@ -215,7 +202,6 @@ import AppKit
         }
         precondition(sorted.map(\.pid) == [40, 30, 10, 20])
 
-        // Slow apps can still supply visible targets through WindowServer.
         let record = ScreenWindow(id: 777, frame: rect, rank: 2, title: "Visible")
         let missing = ScreenWindow(id: 778, frame: rect, rank: 3, title: "Unknown")
         let fallback = SwitchTarget.fallback(pid: 42, name: "Slow", hidden: false, scope: .active,
@@ -236,7 +222,6 @@ import AppKit
             precondition(visible.contains { Int($0.id) == window.windowNumber })
             window.orderOut(nil)
         }
-        // Open the real configuration alert and close without changing permissions.
         let check = Timer(timeInterval: 0.3, repeats: false) { _ in
             MainActor.assumeIsolated {
                 func descendants(_ view: NSView) -> [NSView] {

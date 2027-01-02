@@ -1,11 +1,8 @@
-//! fanotify, reporting folders by handle and items by name (`FAN_REPORT_DFID_NAME`): what the
-//! service follows a whole file system with. Needs `CAP_SYS_ADMIN`.
-//!
-//! Each event says "something named N in the folder with handle H changed". The handle is turned
-//! into the folder's path by opening it ([`Resolver`]), which needs `CAP_DAC_READ_SEARCH`. A
-//! folder gone by then has no path: its deletion comes as an event of its own, from its parent.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
-use std::collections::HashMap;
+
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -13,10 +10,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use arke_core::journal::Change;
+use arke_core::recent::Recent;
 
-/// What the service asks fanotify for: items created, deleted, moved, written to and with their
-/// times or permissions changed, folders included. Not `FAN_CLOSE_WRITE`: the writes already
-/// say so.
 const MASK: u64 = libc::FAN_CREATE
     | libc::FAN_DELETE
     | libc::FAN_MOVED_FROM
@@ -24,24 +19,16 @@ const MASK: u64 = libc::FAN_CREATE
     | libc::FAN_MODIFY
     | libc::FAN_ATTRIB
     | libc::FAN_ONDIR;
-/// The most folder paths remembered: the folders written to lately.
-const CACHE_MAX: usize = 1 << 16;
-/// The fixed part of an event (`struct fanotify_event_metadata`).
+const KEPT: usize = 1 << 15;
 const META_LEN: usize = 24;
-/// The fixed part of a folder handle record: its header, the file system's ID and the handle's
-/// length and type.
 const FID_LEN: usize = 4 + 8 + 8;
-/// `FAN_EVENT_INFO_TYPE_FID`, `_DFID_NAME`, `_DFID`.
 const INFO_FID: u8 = 1;
 const INFO_DFID_NAME: u8 = 2;
 const INFO_DFID: u8 = 3;
 
-/// One fanotify group, following one file system.
 pub(crate) struct Fan(OwnedFd);
 
 impl Fan {
-    /// A new group, read without blocking; its queue has no limit (the service's memory limit is
-    /// its limit), so no change is dropped while the service is busy.
     pub(crate) fn new() -> io::Result<Self> {
         let flags = libc::FAN_CLASS_NOTIF
             | libc::FAN_CLOEXEC
@@ -59,7 +46,6 @@ impl Fan {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
-    /// Follows the whole file system `path` is on. btrfs refuses a subvolume with `EXDEV`.
     pub(crate) fn mark_file_system(&self, path: &Path) -> io::Result<()> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: the group's descriptor is open; path is NUL-terminated and lives across the call.
@@ -82,7 +68,6 @@ impl Fan {
         self.0.as_raw_fd()
     }
 
-    /// Reads what's queued into `buf`: `Ok(0)` when nothing is.
     pub(crate) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: reads at most buf.len() bytes into buf.
         let got = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -97,21 +82,16 @@ impl Fan {
     }
 }
 
-/// One event, as read.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Event {
-    /// The queue overflowed: changes were dropped.
     Overflow,
-    /// The item `name` in the folder `dir` changed (`name` empty: the folder itself).
     Named {
         mask: u64,
-        /// The folder's handle: its length, type and bytes, as `struct file_handle` has them.
         dir: Vec<u8>,
         name: OsString,
     },
 }
 
-/// The events in what [`Fan::read`] gave; what can't be read is left out.
 pub(crate) fn parse(mut buf: &[u8]) -> Vec<Event> {
     let mut events = Vec::new();
     while buf.len() >= META_LEN {
@@ -133,7 +113,6 @@ pub(crate) fn parse(mut buf: &[u8]) -> Vec<Event> {
     events
 }
 
-/// The folder and name of an event from its records.
 fn named(mask: u64, mut info: &[u8]) -> Option<Event> {
     while info.len() >= 4 {
         let kind = info[0];
@@ -166,24 +145,18 @@ fn named(mask: u64, mut info: &[u8]) -> Option<Event> {
     None
 }
 
-/// Folder handles to paths, through one mount of the file system.
-///
-/// The mount's folder is open only while a batch of events is turned into paths
-/// ([`Resolver::release`] after each): held open, it would keep the disk from being unmounted
-/// ("target is busy").
 pub(crate) struct Resolver {
     point: CString,
     mount: Option<OwnedFd>,
-    cache: HashMap<Vec<u8>, PathBuf>,
+    cache: Recent<Vec<u8>, PathBuf>,
 }
 
 impl Resolver {
-    /// Opens folder handles through the mount at `point`, which must be open-able now.
     pub(crate) fn new(point: &Path) -> io::Result<Self> {
         let mut resolver = Self {
             point: CString::new(point.as_os_str().as_bytes())?,
             mount: None,
-            cache: HashMap::new(),
+            cache: Recent::new(KEPT),
         };
         resolver.mount()?;
         resolver.release();
@@ -211,34 +184,26 @@ impl Resolver {
         Ok(raw)
     }
 
-    /// Closes the mount's folder until the next batch.
     pub(crate) fn release(&mut self) {
         self.mount = None;
     }
 
-    /// The paths remembered may be wrong now: a folder was moved or deleted.
     pub(crate) fn forget(&mut self) {
         self.cache.clear();
     }
 
-    /// The folder's path (as the service sees it), `None` once it's gone.
     pub(crate) fn path(&mut self, handle: &[u8]) -> Option<PathBuf> {
         if let Some(path) = self.cache.get(handle) {
             return Some(path.clone());
         }
         let mount = self.mount().ok()?;
         let path = open(mount, handle)?;
-        if self.cache.len() >= CACHE_MAX {
-            self.cache.clear();
-        }
         self.cache.insert(handle.to_vec(), path.clone());
         Some(path)
     }
 }
 
-/// The path of the folder with `handle`, opened through the mount `mount`.
 fn open(mount: libc::c_int, handle: &[u8]) -> Option<PathBuf> {
-    // `struct file_handle` is aligned as its u32 length: copy it into u32s.
     let mut aligned = vec![0u32; handle.len().div_ceil(4)];
     // SAFETY: aligned has at least handle.len() bytes; the two don't overlap.
     unsafe {
@@ -266,8 +231,6 @@ fn open(mount: libc::c_int, handle: &[u8]) -> Option<PathBuf> {
     super::mounts::live_path(link.into_os_string())
 }
 
-/// The changes events say, as paths the service sees (for [`super::mounts`] to turn into those
-/// Arke sees). `Err` when the queue overflowed.
 pub(crate) fn changes(events: Vec<Event>, resolver: &mut Resolver) -> Result<Vec<Change>, ()> {
     let mut out = Vec::with_capacity(events.len());
     for event in events {
@@ -287,10 +250,10 @@ pub(crate) fn changes(events: Vec<Event>, resolver: &mut Resolver) -> Result<Vec
         } else {
             folder.join(name)
         };
-        out.push(Change {
+        out.push(Change::at(
             path,
-            moved_in: mask & libc::FAN_ONDIR != 0 && mask & libc::FAN_MOVED_TO != 0,
-        });
+            mask & libc::FAN_ONDIR != 0 && mask & libc::FAN_MOVED_TO != 0,
+        ));
     }
     Ok(out)
 }
@@ -299,10 +262,9 @@ pub(crate) fn changes(events: Vec<Event>, resolver: &mut Resolver) -> Result<Vec
 mod tests {
     use super::*;
 
-    /// An event as the kernel writes it: the fixed part, then one folder-handle record.
     fn event(mask: u64, kind: u8, handle: &[u8], name: &[u8]) -> Vec<u8> {
         let mut record = vec![kind, 0, 0, 0];
-        record.extend_from_slice(&[0; 8]); // fsid
+        record.extend_from_slice(&[0; 8]);
         record.extend_from_slice(&(handle.len() as u32).to_ne_bytes());
         record.extend_from_slice(&1i32.to_ne_bytes());
         record.extend_from_slice(handle);
@@ -373,11 +335,9 @@ mod tests {
     #[test]
     fn an_overflow_and_damaged_events_are_told_apart() {
         let mut overflow = event(libc::FAN_Q_OVERFLOW, INFO_DFID_NAME, &[1; 8], b"x");
-        // An overflow has no records.
         overflow.truncate(META_LEN);
         overflow[0..4].copy_from_slice(&(META_LEN as u32).to_ne_bytes());
         assert_eq!(parse(&overflow), vec![Event::Overflow]);
-        // Lengths past the end.
         let mut lie = event(libc::FAN_CREATE, INFO_DFID_NAME, &[1; 8], b"x");
         lie[0..4].copy_from_slice(&9999u32.to_ne_bytes());
         assert_eq!(parse(&lie), vec![]);
@@ -387,8 +347,6 @@ mod tests {
         assert_eq!(parse(&[0; 10]), vec![]);
     }
 
-    /// The real thing, as root (the container tests): a file system followed from a mark on it,
-    /// folder handles turned into paths.
     #[test]
     fn follows_a_file_system_as_root() {
         // SAFETY: no arguments.
@@ -399,7 +357,6 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let fan = Fan::new().unwrap();
         fan.mark_file_system(&root).unwrap();
-        // Through the temporary folder's own mount (`/tmp` may be a file system of its own).
         let mut resolver = Resolver::new(&root).unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/a.txt"), b"x").unwrap();
@@ -426,7 +383,6 @@ mod tests {
                 .any(|c| c.path == root.join("moved") && c.moved_in),
             "{ours:?}"
         );
-        // The file's folder was renamed before the events were read: it comes under the new name.
         assert!(
             ours.iter().any(|c| c.path == root.join("moved/a.txt")),
             "{ours:?}"

@@ -1,5 +1,6 @@
-//! Taking single items out of an archive (`extract_items`, `read_item`): only what was asked for,
-//! in one pass, under the rules of extracting everything.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
 use super::formats::{body, fixture};
 use super::tree::{noise, tree_of, try_tree, write_tar, write_tar_gz};
@@ -14,7 +15,6 @@ const ENTRIES: [(&str, &[u8]); 6] = [
     ("b.bin", &[7; 3000]),
 ];
 
-/// [`ENTRIES`] as a zip, a tar, a tar.gz and a 7z.
 fn every_format(sb: &Sandbox) -> Vec<PathBuf> {
     use sevenz_rust2::ArchiveEntry;
     let zip = sb.0.join("x.zip");
@@ -35,7 +35,6 @@ fn every_format(sb: &Sandbox) -> Vec<PathBuf> {
     vec![zip, tar, gz, seven]
 }
 
-/// Takes the items at `paths` out into `dest`.
 fn take(
     archive: &Path,
     paths: &[&str],
@@ -52,7 +51,6 @@ fn take(
     extract_items(archive, &tree, &items, dest, &options)
 }
 
-/// What is under `root`, sorted, folders with a `/` at the end.
 fn found(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -79,8 +77,6 @@ fn only_what_is_asked_for_comes_out() {
     for (n, archive) in every_format(&sb).iter().enumerate() {
         let what = archive.display();
         let dest = sb.0.join(format!("items{n}"));
-        // A file, a folder with everything in it, one only named in paths, and an empty one. The
-        // file inside the folder comes along once.
         let paths = ["b.bin", "docs", "docs/a.txt", "only/named", "empty"];
         let summary = take(archive, &paths, &dest, None).unwrap();
         assert_eq!((summary.files, summary.dirs), (4, 2), "{what}");
@@ -101,13 +97,11 @@ fn only_what_is_asked_for_comes_out() {
         assert_eq!(fs::read(dest.join("b.bin")).unwrap(), [7; 3000], "{what}");
         assert_eq!(fs::read(dest.join("docs/deep/c.txt")).unwrap(), b"deep");
 
-        // What is there already stays, and is counted.
         fs::write(dest.join("b.bin"), "mine").unwrap();
         let summary = take(archive, &["b.bin"], &dest, None).unwrap();
         assert_eq!((summary.files, summary.skipped_existing), (0, 1), "{what}");
         assert_eq!(fs::read(dest.join("b.bin")).unwrap(), b"mine");
 
-        // The archive itself: the same as extracting everything.
         let all = sb.0.join(format!("all{n}"));
         let summary = take(archive, &[""], &all, None).unwrap();
         let extracted = sb.0.join(format!("extracted{n}"));
@@ -123,8 +117,6 @@ fn only_what_is_asked_for_comes_out() {
     }
 }
 
-/// Files of one solid block are taken out in one pass, which ends at the last of them; a block
-/// with nothing to take out isn't decoded at all.
 #[test]
 fn a_solid_block_is_decoded_once() {
     use sevenz_rust2::ArchiveEntry;
@@ -148,13 +140,10 @@ fn a_solid_block_is_decoded_once() {
         fs::read(dest.join("檔案_7.txt")).unwrap(),
         vec![b'h'; 10_000]
     );
-    // The eight files up to the last one asked for, and no others.
     let seen = *seen.lock();
     assert_eq!((seen.done, seen.total), (80_000, 80_000));
 }
 
-/// Each item to a path of its own, in one pass, and told of as it is there. One asked for twice
-/// is there twice.
 #[test]
 fn items_go_each_to_its_own_path() {
     let sb = Sandbox::new("take-to");
@@ -194,14 +183,12 @@ fn items_go_each_to_its_own_path() {
         assert!(dest.join("none").is_dir(), "{what}");
         assert_eq!(fs::read(dest.join("deeper/b.txt")).unwrap(), b"hello");
 
-        // Again: what is there stays, and nothing is told of.
         let placed = |path: &Path| panic!("{what}: {}", path.display());
         let summary = extract_to(archive, &tree, &items, &placed, &options).unwrap();
         assert_eq!((summary.files, summary.skipped_existing), (0, 4), "{what}");
     }
 }
 
-/// Two names that are one on Windows are two files in the archive, and both come out.
 #[test]
 fn names_that_differ_in_case_both_come_out() {
     let sb = Sandbox::new("take-to-case");
@@ -214,7 +201,11 @@ fn names_that_differ_in_case_both_come_out() {
     let options = opts(&cancel, &|_| {});
     let summary = extract_to(&path, &tree, &items, &|_| {}, &options).unwrap();
     assert_eq!((summary.files, summary.skipped_existing), (2, 0));
-    let second = if cfg!(windows) { "a (2).txt" } else { "a.txt" };
+    let second = if cfg!(any(windows, target_os = "macos")) {
+        "a (2).txt"
+    } else {
+        "a.txt"
+    };
     assert_eq!(found(&dest), ["A.txt", second]);
     assert_eq!(fs::read(dest.join(second)).unwrap(), b"lower");
 }
@@ -231,7 +222,6 @@ fn a_file_is_handed_on_piece_by_piece() {
         let mut out = Vec::new();
         assert!(copy_item(&archive, &tree, item, &mut out, &options).unwrap());
         assert_eq!(out, [7; 3000], "{what}");
-        // Whoever takes it has had enough.
         let mut full = &mut [0u8; 100][..];
         let err = copy_item(&archive, &tree, item, &mut full, &options).unwrap_err();
         assert!(matches!(err, ArchiveError::Write { .. }), "{what}: {err:?}");
@@ -266,7 +256,6 @@ fn the_start_of_a_file_is_read_into_memory() {
         let folder = read_item(&archive, &tree, tree.find("docs").unwrap(), 9, &options);
         assert!(matches!(folder, Err(ArchiveError::NotThere { .. })));
     }
-    // The methods decoded besides the zip crate's own.
     for name in ["zstd-frames.zip", "deflate64.zip", "lzma.zip"] {
         let archive = fixture(name);
         let tree = tree_of(&archive);
@@ -305,7 +294,6 @@ fn protected_items_take_the_password() {
     }
 }
 
-/// An archive that was changed since isn't the one whose entries were counted.
 #[test]
 fn a_changed_archive_is_refused() {
     let sb = Sandbox::new("take-changed");
@@ -324,7 +312,6 @@ fn a_changed_archive_is_refused() {
     assert!(matches!(err, ArchiveError::Changed { .. }), "{err:?}");
 }
 
-/// Entries that come to one name are listed under two, and that is what they are taken out as.
 #[test]
 fn two_entries_of_one_name_both_come_out() {
     let sb = Sandbox::new("take-twins");
@@ -335,7 +322,6 @@ fn two_entries_of_one_name_both_come_out() {
         ("Case.txt", b"three"),
     ];
     write_tar(File::create(&path).unwrap(), &entries);
-    // `append_data` tidies the path it is given: put the double slash in by hand.
     let mut bytes = fs::read(&path).unwrap();
     let mut header = tar::Header::new_gnu();
     header.as_mut_bytes()[..11].copy_from_slice(b"what//a.txt");
@@ -375,13 +361,56 @@ fn cancelling_leaves_no_part_of_a_file() {
         assert!(summary.cancelled);
         assert_eq!(found(&dest), [""; 0]);
 
-        // Cancelled already.
         let item = tree.find("b.txt").unwrap();
         assert_eq!(read_item(&path, &tree, item, 9, &options).unwrap(), None);
     }
 }
 
-/// Single files out of what Windows reads, through each of its readers.
+#[cfg(windows)]
+#[test]
+fn a_protected_rar_is_said_to_stay_locked() {
+    if libarchive::api().is_none() && system_tar().is_none() {
+        return;
+    }
+    let sb = Sandbox::new("take-locked-rar");
+    let rar = sb.0.join("x.rar");
+    let blocks = [rar_sums::build::locked_file("a.txt", &[7; 16])];
+    fs::write(&rar, rar_sums::build::archive(false, &blocks)).unwrap();
+    let cancel = AtomicBool::new(false);
+    for password in [None, Some("secret")] {
+        let options = ExtractOptions {
+            password,
+            ..opts(&cancel, &|_| {})
+        };
+        let err = extract(&rar, &sb.0.join("out"), ArchiveKind::Rar, &options).unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Locked { format: "RAR" }),
+            "{password:?}: {err:?}"
+        );
+        assert!(!sb.0.join("out").join("a.txt").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_rar_read_wrongly_is_not_said_to_be_damaged() {
+    if libarchive::api().is_none() && system_tar().is_none() {
+        return;
+    }
+    let sb = Sandbox::new("take-unread-rar");
+    let rar = sb.0.join("x.rar");
+    let blocks = [rar_sums::build::file("a.txt", b"first", Some(7))];
+    fs::write(&rar, rar_sums::build::archive(false, &blocks)).unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = opts(&cancel, &|_| {});
+    let err = extract(&rar, &sb.0.join("out"), ArchiveKind::Rar, &options).unwrap_err();
+    assert!(
+        matches!(err, ArchiveError::Unreadable { format: "RAR", .. }),
+        "{err:?}"
+    );
+    assert!(!sb.0.join("out").join("a.txt").exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn items_come_out_of_the_formats_windows_reads() {
@@ -424,7 +453,7 @@ fn items_come_out_of_the_formats_windows_reads() {
         check("tar", &|places| {
             bsdtar::extract(&tar, kind, &rar, places, &options)
         });
-        let sums = rar_sums::read(&[&rar]);
+        let sums = rar_sums::read(&[&rar]).sums();
         check("staged", &|places| {
             bsdtar::extract_staged(&tar, kind, &rar, sums.as_ref(), places, &options)
         });

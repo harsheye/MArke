@@ -1,4 +1,3 @@
-//! Mac browsing support. Enumerate locations on Arke's places worker.
 use crate::shell::{KnownFolder, Place, PlaceKind, ShellError};
 use objc2_foundation::{
     NSFileManager, NSSearchPathDirectory as Dir, NSSearchPathDomainMask as Domain,
@@ -15,6 +14,7 @@ pub(crate) mod intents;
 pub(crate) mod spotlight;
 pub(crate) mod volumes;
 pub(crate) mod trash;
+pub(crate) mod tags;
 
 pub(crate) fn places() -> Vec<Place> {
     let fm = NSFileManager::defaultManager();

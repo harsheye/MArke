@@ -3,7 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export MARKE_INTENTS="$PWD/target/intents"
 bash packaging/macos/intents.sh "$MARKE_INTENTS"
-cargo build --locked -p arke-app --bin arke
+profile=debug
+args=()
+if [[ "${1:-}" == --release ]]; then
+    profile=release-fast
+    args=(--profile release-fast)
+fi
+cargo build --locked -p arke-app --bin arke ${args[@]+"${args[@]}"}
 # Assemble away from the running app. A signing failure leaves it intact.
 destination="$PWD/target/Marke.app"
 stage=$(mktemp -d "$PWD/target/arke-build.XXXXXXXX")
@@ -12,14 +18,14 @@ app="$stage/Marke.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
 cp -R "$MARKE_INTENTS/Metadata.appintents" "$app/Contents/Resources/"
 cp packaging/macos/Info.plist "$app/Contents/"
-install -m 755 target/debug/arke "$app/Contents/MacOS/Marke"
+install -m 755 "target/$profile/arke" "$app/Contents/MacOS/Marke"
 iconset="$stage/Arke.iconset"
 mkdir -p "$iconset"
 for n in 16 32 128 256 512; do
     for scale in 1 2; do
         suffix=""
         if [[ $scale = 2 ]]; then suffix="@2x"; fi
-        sips -s format png -z "$((n*scale))" "$((n*scale))" crates/app/assets/brand/arke.svg --out "$iconset/icon_${n}x${n}$suffix.png" >/dev/null
+        sips -s format png -z "$((n*scale))" "$((n*scale))" crates/app/assets/brand/marke.svg --out "$iconset/icon_${n}x${n}$suffix.png" >/dev/null
     done
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Arke.icns"

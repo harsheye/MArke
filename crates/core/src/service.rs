@@ -1,24 +1,7 @@
-//! Background directory service: listing and watching run on background threads and
-//! report through `Sink`.
-//!
-//! Each navigation bumps the generation; threads check it in their loops and quit when
-//! stale, without sending results. Every request gets a fresh thread, so an old request
-//! stuck in network I/O never blocks a new one (the stuck thread exits after the OS timeout).
-//!
-//! Network locations (when a [`NetProbe`] is set):
-//! - The server is probed while listing; if it is definitely unreachable we fail right away
-//!   instead of waiting for the SMB timeout.
-//! - Recently listed network folders are remembered and shown first (`cached`) on revisit,
-//!   then replaced by fresh contents, so they stay visible if the server goes away.
-//! - SMB watching sometimes misses events, but we don't poll (it keeps NAS disks awake and
-//!   generates traffic). [`DirService::recheck`] (Arke regains focus) relists once, diffs
-//!   against the last listing and sends only the differences.
-//!
-//! Watching sleeps until something happens: a change, a recheck request, or the folder being
-//! left (navigating or cancelling stops it). Every watched folder shares one thread that batches
-//! changes into deltas (`watch_hub`), and the OS side shares one too (`winfs`), so a tab in the
-//! background costs no thread of its own and nothing while its folder doesn't change, and its
-//! list stays current.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 
 mod ahead;
 mod watch_hub;
@@ -38,139 +21,87 @@ use crate::entry::Entry;
 use crate::fs::{Change, ChangeEvent, DirIter, Fs, Listed, Outdated};
 use crate::model::Delta;
 use crate::net::{FailKind, NetProbe};
+use crate::pace::Pace;
 use crate::sort::SortSpec;
 
-/// Request generation; bumped by every navigation so stale results can be dropped.
 pub type Gen = u64;
 
-/// Options for [`DirService::navigate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListOptions {
-    /// Order of the entries in each snapshot.
     pub sort: SortSpec,
-    /// Include hidden items (see [`Entry::concealed`]).
     pub show_hidden: bool,
-    /// Watch the directory for changes.
     pub watch: bool,
-    /// Answer a folder shortcut with [`IoEvent::FolderShortcut`] instead of its contents.
     pub follow_shortcut: bool,
 }
 
-/// Result of a directory request, delivered to the [`Sink`].
 #[derive(Debug)]
 pub enum IoEvent {
-    /// Listing snapshot (sorted and filtered). `complete == false` means still streaming.
     Listing {
-        /// Request this snapshot answers.
         generation: Gen,
-        /// Directory listed.
         path: PathBuf,
-        /// Visible entries so far, sorted by `sorted_by`.
         entries: Arc<Vec<Entry>>,
-        /// Order of `entries`.
         sorted_by: SortSpec,
-        /// Final snapshot for this generation; later changes arrive as `Delta`.
         complete: bool,
-        /// Entries left out as hidden.
         hidden_count: usize,
-        /// How long listing and sorting took.
         timing: ListTiming,
-        /// Last known contents of a network folder (fresh ones still on the way).
         cached: bool,
     },
-    /// Listing failed (folder gone, access denied, server unreachable...).
     ListFailed {
-        /// Request that failed.
         generation: Gen,
-        /// Directory that could not be listed.
         path: PathBuf,
-        /// Localized message for display.
         error: String,
-        /// Decides which action the UI offers.
         kind: FailKind,
     },
-    /// The path is a file, not a folder (typed or pasted in the path bar, passed on the command
-    /// line...). The UI opens it and shows its folder instead, like Explorer.
     IsFile {
-        /// Request this answers.
         generation: Gen,
-        /// The file.
         path: PathBuf,
     },
-    /// The path leads through an archive file, as places in archives are shown and typed
-    /// (`C:\docs\pack.zip\photos`). The UI goes to the place it means.
     InArchive {
-        /// Request this answers.
         generation: Gen,
-        /// The place, as Arke writes it ([`crate::archive_path`]).
         place: PathBuf,
     },
-    /// The folder is a Windows folder shortcut (`desktop.ini` + `target.lnk`). The UI resolves
-    /// `target.lnk` and navigates to (or shells) its target instead.
     FolderShortcut {
-        /// Request this answers.
         generation: Gen,
-        /// The shortcut folder.
         path: PathBuf,
     },
-    /// Changes in the listed directory, found by watching.
     Delta {
-        /// Listing these changes apply to.
         generation: Gen,
-        /// The changes, to apply with [`crate::DirModel::apply_delta`].
         delta: Delta,
     },
-    /// The watcher overflowed or saw too many changes; relist.
     NeedsRescan {
-        /// Listing that must be redone.
         generation: Gen,
     },
 }
 
-/// Timing of one listing snapshot.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ListTiming {
-    /// Time spent enumerating (including per-entry metadata).
     pub enumerate: Duration,
-    /// Time spent sorting.
     pub sort: Duration,
-    /// Time from the request to this snapshot.
     pub total: Duration,
 }
 
-/// Receives [`IoEvent`]s on background threads.
 pub type Sink = Arc<dyn Fn(IoEvent) + Send + Sync>;
 
-/// Lists and watches directories on background threads (see the module docs).
 pub struct DirService {
     fs: Arc<dyn Fs>,
     current: Arc<AtomicU64>,
     sink: Sink,
     probe: Option<Arc<dyn NetProbe>>,
     cache: Arc<Mutex<NetCache>>,
-    /// Recheck trigger for the current network folder ([`DirService::recheck`]).
     recheck: Arc<Mutex<Option<flume::Sender<()>>>>,
-    /// The current folder's watch, to stop when it is left.
     watch_stop: Arc<Mutex<Option<watch_hub::WatchId>>>,
-    /// The listing this service came with, if it began as a [`ListAhead`].
     ahead: Mutex<ahead::Ahead>,
-    /// How often watch and recheck threads woke up (tests check they don't poll).
     #[cfg(test)]
     wakeups: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// Number of network folders remembered.
 const NET_CACHE_DIRS: usize = 32;
-/// Folders with more entries are not remembered (memory, and they are slow to list anyway).
 const NET_CACHE_MAX_ENTRIES: usize = 50_000;
-/// Network folders with more entries are not rechecked (every recheck transfers the whole listing).
-const NET_RECHECK_MAX_ENTRIES: usize = 10_000;
+const NET_RECHECK_COST_FACTOR: u32 = 10;
 
-/// Recently listed network folders (memory only).
 #[derive(Default)]
 struct NetCache {
     dirs: HashMap<String, Cached>,
-    /// Oldest first.
     order: VecDeque<String>,
 }
 
@@ -178,12 +109,19 @@ struct Cached {
     entries: Arc<Vec<Entry>>,
     sorted_by: SortSpec,
     show_hidden: bool,
-    /// Hiding rules version used when filtering.
     rules: u32,
     hidden_count: usize,
 }
 
+static NET_CACHES: crate::droppable::Instances<Mutex<NetCache>> =
+    crate::droppable::Instances::new("network folder listings", |cache| cache.lock().forget());
+
 impl NetCache {
+    fn forget(&mut self) {
+        self.dirs = HashMap::new();
+        self.order = VecDeque::new();
+    }
+
     fn get(&self, path: &Path, show_hidden: bool) -> Option<(Arc<Vec<Entry>>, SortSpec, usize)> {
         let c = self.dirs.get(&crate::path::key(path))?;
         (c.show_hidden == show_hidden && c.rules == crate::entry::hidden_rules_version())
@@ -203,40 +141,28 @@ impl NetCache {
     }
 }
 
-/// Which of probe and listing reached a verdict first.
 const OUTCOME_PENDING: u8 = 0;
 const OUTCOME_LISTED: u8 = 1;
 const OUTCOME_FAILED: u8 = 2;
 
-/// How long after a network folder is asked for the probe's "down" may cut its listing short. A
-/// connection refused comes back at once, while Windows may still be connecting to a server that
-/// does answer it (its first folder there): the listing gets this long first (#1161). A server
-/// that doesn't answer at all takes the probe about this long anyway.
 const PROBE_GRACE: Duration = Duration::from_millis(1500);
-/// Streaming snapshot interval: slow (network) directories send what they have so far this often.
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
-/// Whether a snapshot is due is asked after each of this many first items, which a slow server may
-/// hand out a few at a time, and then only after every [`CLOCK_EVERY`]th: in a big folder,
-/// reading the clock for every item adds up.
 const CLOCK_ALWAYS: usize = 512;
-/// See [`CLOCK_ALWAYS`].
 const CLOCK_EVERY: usize = 16;
-/// Debounce for coalescing watch events.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
-/// Maximum delay while events keep arriving.
 const WATCH_MAX_LATENCY: Duration = Duration::from_millis(500);
-/// A coalesced batch with more changes than this requests a relist instead.
 const WATCH_MAX_BATCH: usize = 512;
 
 impl DirService {
-    /// Creates the service without network handling (see [`Self::with_probe`]); spawns nothing yet.
     pub fn new(fs: Arc<dyn Fs>, sink: Sink) -> Self {
+        let cache: Arc<Mutex<NetCache>> = Arc::default();
+        NET_CACHES.add(&cache);
         Self {
             fs,
             current: Arc::new(AtomicU64::new(0)),
             sink,
             probe: None,
-            cache: Arc::default(),
+            cache,
             recheck: Arc::default(),
             watch_stop: Arc::default(),
             ahead: Mutex::default(),
@@ -245,30 +171,22 @@ impl DirService {
         }
     }
 
-    /// If the current folder is on the network, relists it and sends differences (call when
-    /// Arke regains focus). Returns without touching the network; listing runs in the background.
     pub fn recheck(&self) {
         if let Some(tx) = self.recheck.lock().as_ref() {
             let _ = tx.try_send(());
         }
     }
 
-    /// Enables network handling (server probing, remembering network folders).
     #[must_use]
     pub fn with_probe(mut self, probe: Arc<dyn NetProbe>) -> Self {
         self.probe = Some(probe);
         self
     }
 
-    /// Generation of the latest [`Self::navigate`]; events with other generations are stale.
     pub fn current_gen(&self) -> Gen {
         self.current.load(Ordering::Acquire)
     }
 
-    /// Starts listing `path`. Returns the new generation immediately and does no I/O itself.
-    ///
-    /// The first request of a service that began as a [`ListAhead`] goes on with that listing if
-    /// it is the one asked for; [`Self::take_ahead`] then has what it found so far.
     pub fn navigate(&self, path: PathBuf, opts: ListOptions) -> Gen {
         if self.ahead.lock().claim(&path, &opts) {
             return self.current_gen();
@@ -292,8 +210,6 @@ impl DirService {
         let spawn = std::thread::Builder::new()
             .name(format!("list-{generation}"))
             .spawn(move || {
-                // A bug in background work must not take down the app: a panic becomes a listing
-                // failure.
                 let failed = job.clone();
                 let shown = path.clone();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -314,29 +230,21 @@ impl DirService {
         generation
     }
 
-    /// What the [`ListAhead`] this service began as has found for the request that went on with it,
-    /// in order; from now on its events go to the sink. Nothing for any other request. Call it
-    /// once after the first [`Self::navigate`], and handle these before anything from the sink.
     pub fn take_ahead(&self) -> Vec<IoEvent> {
         let claimed = self.ahead.lock().take_claimed();
         claimed.map_or_default(|relay| relay.pass_on(Arc::clone(&self.sink)))
     }
 
-    /// Whether [`Self::take_ahead`] would give the folder's full listing now.
     pub fn listed_ahead(&self) -> bool {
         self.ahead.lock().has_listing()
     }
 
-    /// Invalidates all current background work (e.g. when closing the window).
     pub fn cancel(&self) {
         self.current.fetch_add(1, Ordering::AcqRel);
         self.stop_threads();
     }
 
-    /// Stops the previous folder's watch and wakes its recheck thread to quit (call after bumping
-    /// the generation: a watch that registers later sees it is stale and stops by itself).
     fn stop_threads(&self) {
-        // Dropping the sender ends the recheck thread's wait.
         drop(self.recheck.lock().take());
         let stop = self.watch_stop.lock().take();
         if let Some(id) = stop
@@ -346,7 +254,6 @@ impl DirService {
         }
     }
 
-    /// How often this service's watch and recheck threads have woken up so far.
     #[cfg(test)]
     fn wakeups(&self) -> usize {
         self.wakeups.load(Ordering::Relaxed)
@@ -371,8 +278,6 @@ struct Job {
     watch_stop: Arc<Mutex<Option<watch_hub::WatchId>>>,
     #[cfg(test)]
     wakeups: Arc<std::sync::atomic::AtomicUsize>,
-    /// Whether probe or listing decided first; if the probe found the server down, the listing is
-    /// not sent.
     outcome: Arc<AtomicU8>,
 }
 
@@ -387,8 +292,6 @@ impl Job {
         }
     }
 
-    /// Whether the listing may still be sent (not if the probe already failed). The first send
-    /// marks it listed.
     fn claim_listing(&self) -> bool {
         match self.outcome.compare_exchange(
             OUTCOME_PENDING,
@@ -401,7 +304,6 @@ impl Job {
         }
     }
 
-    /// Reports failure (from probe or listing; only the first verdict is sent). Whether it was.
     fn fail(&self, path: PathBuf, error: String, kind: FailKind) -> bool {
         let first = self
             .outcome
@@ -423,14 +325,10 @@ impl Job {
         first
     }
 
-    /// Whether `path` is a file (or a link to one) rather than a folder.
     fn is_file(&self, path: &Path) -> bool {
         !self.is_stale() && self.fs.stat(path).is_ok_and(|e| !e.is_dir_like())
     }
 
-    /// What `path`, which couldn't be listed, is instead: a file (a path typed or pasted in full),
-    /// which the UI opens, or a place in an archive. An archive file written with a separator at
-    /// its end is the second.
     fn instead_of_folder(&self, path: &Path) -> Option<IoEvent> {
         let generation = self.generation;
         let place = || {
@@ -449,8 +347,6 @@ impl Job {
         place()
     }
 
-    /// Reports what the path is instead of a folder to list here, a file or a place in an archive
-    /// (unless the probe already failed it).
     fn found(&self, what: IoEvent) {
         if self
             .outcome
@@ -466,8 +362,6 @@ impl Job {
         }
     }
 
-    /// The place `path` means when it leads through an archive file. Asks the disk only about
-    /// names an archive could have.
     fn in_archive(&self, path: &Path) -> Option<PathBuf> {
         if self.is_stale() || crate::site::off_disk(path) {
             return None;
@@ -475,8 +369,6 @@ impl Job {
         ArchivePath::find(&*self.fs, path).map(|place| place.to_path())
     }
 
-    /// Network folder: sends the last contents first while probing the server, failing fast if
-    /// it is unreachable. Returns whether cached contents were sent.
     fn start_network(
         &self,
         path: &Path,
@@ -518,9 +410,6 @@ impl Job {
                         return;
                     }
                     let reach = probe.reach(&server);
-                    // Only a server whose name resolves but doesn't answer is reported before the
-                    // listing ends. A name the probe can't resolve may still work for Windows'
-                    // network redirector (NetBIOS-only names, #262): the listing decides.
                     let down = reach == crate::net::Reach::Down;
                     let Some(error) = down
                         .then(|| crate::net::describe_reach(reach, &server))
@@ -539,9 +428,6 @@ impl Job {
         shown
     }
 
-    /// Starts listing `path`: its entries, or for `\\server` its shares (there is no folder to
-    /// list; the bool says so). On failure reports it (or that `path` is a file) and returns
-    /// `None`.
     fn open_listing(&self, path: &Path, network: bool) -> Option<(Listed, bool)> {
         let server = self.probe.as_ref().zip(crate::net::share_server(path));
         let listed = if let Some((probe, server)) = server {
@@ -570,9 +456,6 @@ impl Job {
         }
     }
 
-    /// Whether `path` is a folder shortcut (`desktop.ini` naming the folder-shortcut class and
-    /// `target.lnk`, both seen in its listing as `markers`), answered with
-    /// [`IoEvent::FolderShortcut`] instead of a listing. `desktop.ini` is read only then.
     fn answered_as_folder_shortcut(&self, markers: u8, path: &Path) -> bool {
         if markers != crate::folder_shortcut::BOTH_MARKERS
             || !self
@@ -620,21 +503,16 @@ impl Job {
             return;
         }
         if !self.claim_listing() {
-            // The probe said the server was down, yet Windows opened the folder: its word on this
-            // server doesn't count from now on, and retrying opens the folder.
             if let Some(server) = unc.as_deref().and_then(crate::net::server_of) {
                 crate::net::probe_misjudged(&server);
             }
             return;
         }
-        // A server's share list can't be watched (F5 relists it).
         let opts = ListOptions {
             watch: opts.watch && !shares,
             ..opts
         };
 
-        // Start watching during the listing so changes made meanwhile aren't missed
-        // (the UI queues them until the full snapshot arrives).
         if opts.watch {
             let job = self.clone();
             let dir = path.clone();
@@ -645,10 +523,8 @@ impl Job {
         }
 
         let mut markers = 0u8;
+        let mut shown: Arc<Vec<Entry>> = Arc::default();
         let mut entries: Vec<Entry> = Vec::new();
-        // Entries up to here have their name order keys (made before each snapshot is cloned, so
-        // each key is made once).
-        let mut keyed = 0usize;
         let mut hidden_count = 0usize;
         let mut last_snapshot = start;
         for (i, item) in listed.entries.enumerate() {
@@ -664,20 +540,17 @@ impl Job {
             make_room(&mut entries);
             entries.push(entry);
 
-            // Cached contents already shown: skip partial snapshots (the list would shrink and grow
-            // again) and wait for the full listing.
-            let look = entries.len() <= CLOCK_ALWAYS || entries.len().is_multiple_of(CLOCK_EVERY);
+            let so_far = shown.len() + entries.len();
+            let look = so_far <= CLOCK_ALWAYS || so_far.is_multiple_of(CLOCK_EVERY);
             if look && !showed_cache && last_snapshot.elapsed() >= SNAPSHOT_INTERVAL {
                 last_snapshot = Instant::now();
-                crate::collate::prepare(&entries[keyed..]);
-                keyed = entries.len();
-                let mut partial = entries.clone();
+                crate::collate::prepare(&entries);
                 let sort_start = Instant::now();
-                opts.sort.sort(&mut partial);
+                shown = Arc::new(opts.sort.merged(shown, std::mem::take(&mut entries), 0));
                 self.send(IoEvent::Listing {
                     generation,
                     path: path.clone(),
-                    entries: Arc::new(partial),
+                    entries: Arc::clone(&shown),
                     sorted_by: opts.sort,
                     complete: false,
                     hidden_count,
@@ -690,26 +563,31 @@ impl Job {
                 });
             }
         }
-        // A folder shortcut (#744) is opened at its target, not listed.
         if !shares && opts.follow_shortcut && self.answered_as_folder_shortcut(markers, &path) {
             return;
         }
-        if entries.len() >= BIG_LIST {
-            entries.shrink_to(entries.len() + ROOM_LEFT);
-        }
+        let total = shown.len() + entries.len();
+        let room = if total >= BIG_LIST { ROOM_LEFT } else { 0 };
+        let room = if shown.is_empty() {
+            if room > 0 {
+                entries.shrink_to(total + room);
+            }
+            0
+        } else {
+            room
+        };
         let enumerate = start.elapsed();
         let sort_start = Instant::now();
-        crate::collate::prepare(&entries[keyed..]);
-        opts.sort.sort(&mut entries);
+        crate::collate::prepare(&entries);
+        let entries = Arc::new(opts.sort.merged(shown, entries, room));
         let sort = sort_start.elapsed();
         log::info!(
             "listed {} entries ({hidden_count} hidden): enumerate {:.1} ms, sort {:.1} ms, {}",
             entries.len(),
             enumerate.as_secs_f64() * 1e3,
             sort.as_secs_f64() * 1e3,
-            path.display()
+            crate::remote::Logged(&path)
         );
-        let entries = Arc::new(entries);
         if network {
             self.remember_network(&path, &entries, opts, hidden_count);
         }
@@ -738,20 +616,12 @@ impl Job {
     #[expect(clippy::unused_self, reason = "only tests count wakeups")]
     const fn woke(&self) {}
 
-    /// Watches `dir` through the hub (see `watch_hub`). Opening the OS watch can block on a
-    /// network path, so this runs on a thread of its own, which ends once the watch is open.
-    ///
-    /// A folder in an archive is listed from the state its file was in before this: if that is
-    /// `outdated` once the watch is open, nothing told of the change, and the folder is listed
-    /// again as if the watch had.
     fn watch_dir(self, dir: &Path, show_hidden: bool, outdated: Option<Outdated>) {
         let Some(hub) = watch_hub::hub() else {
             return;
         };
         let id = watch_hub::next_id();
         {
-            // Checked under the lock, so a navigation either sees this watch or runs before the
-            // check.
             let mut stop = self.watch_stop.lock();
             if self.is_stale() {
                 return;
@@ -776,13 +646,12 @@ impl Job {
                 }
             }
             Err(err) => {
-                log::warn!("cannot watch {}: {err}", dir.display());
+                log::warn!("cannot watch {}: {err}", crate::remote::Logged(dir));
                 let _ = hub.send(watch_hub::Msg::Stop(id));
             }
         }
     }
 
-    /// Network folder listed: remember it (shown first next time) and set up the recheck.
     fn remember_network(
         &self,
         path: &Path,
@@ -790,10 +659,9 @@ impl Job {
         opts: ListOptions,
         hidden_count: usize,
     ) {
-        if opts.watch && entries.len() <= NET_RECHECK_MAX_ENTRIES {
+        if opts.watch {
             let (tx, rx) = flume::bounded(1);
             {
-                // Under the lock: a navigation since then has already cleared the slot.
                 let mut slot = self.recheck.lock();
                 if self.is_stale() {
                     return;
@@ -805,7 +673,7 @@ impl Job {
             let seen = Arc::clone(entries);
             let _ = std::thread::Builder::new()
                 .name(format!("recheck-{}", self.generation))
-                .spawn(move || job.recheck_dir(&dir, &seen, opts.show_hidden, &rx));
+                .spawn(move || job.recheck_dir(&dir, seen, opts.show_hidden, &rx));
         }
         if entries.len() <= NET_CACHE_MAX_ENTRIES {
             self.cache.lock().put(
@@ -821,12 +689,10 @@ impl Job {
         }
     }
 
-    /// Network folder recheck: on each signal, relist once and send only differences.
-    /// Skipped while the server is unreachable (the view is not cleared).
     fn recheck_dir(
         self,
         dir: &Path,
-        first: &[Entry],
+        first: Arc<Vec<Entry>>,
         show_hidden: bool,
         wake: &flume::Receiver<()>,
     ) {
@@ -840,44 +706,62 @@ impl Job {
             };
             (kind, e.size, e.modified, e.attributes)
         };
-        let mut last: HashMap<Arc<str>, Fingerprint> = first
-            .iter()
-            .map(|e| (Arc::clone(&e.name), fingerprint(e)))
-            .collect();
+        let mut first = Some(first);
+        let mut last: HashMap<Arc<str>, Fingerprint> = HashMap::new();
+        let mut due = Instant::now();
         loop {
-            // Wait for a signal; leaving the folder drops the sender, which ends the wait.
             let signal = wake.recv();
             self.woke();
             if signal.is_err() || self.is_stale() {
                 return;
             }
+            while let Some(wait) = due.checked_duration_since(Instant::now()) {
+                match wake.recv_timeout(wait) {
+                    Ok(()) => {}
+                    Err(flume::RecvTimeoutError::Timeout) => break,
+                    Err(flume::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if let Some(first) = first.take() {
+                last = first
+                    .iter()
+                    .map(|e| (Arc::clone(&e.name), fingerprint(e)))
+                    .collect();
+            }
+            let started = Instant::now();
             let Ok(iter) = self.fs.read_dir(dir) else {
                 continue;
             };
             let mut now: HashMap<Arc<str>, Fingerprint> = HashMap::with_capacity(last.len());
             let mut upserts = Vec::new();
-            for entry in iter.filter_map(Result::ok) {
+            let mut broken = false;
+            for entry in iter {
                 if self.is_stale() {
                     return;
                 }
+                let Ok(entry) = entry else {
+                    broken = true;
+                    break;
+                };
                 if entry.concealed(show_hidden) {
                     continue;
                 }
                 let fp = fingerprint(&entry);
-                if last.get(&entry.name) != Some(&fp) {
-                    upserts.push(entry.clone());
+                let (name, old) = last
+                    .remove_entry(&entry.name)
+                    .map_or_else(|| (Arc::clone(&entry.name), None), |(n, fp)| (n, Some(fp)));
+                if old != Some(fp) {
+                    upserts.push(entry);
                 }
-                now.insert(entry.name, fp);
-                if now.len() > NET_RECHECK_MAX_ENTRIES {
-                    return;
-                }
+                now.insert(name, fp);
             }
-            let removed: Vec<Arc<str>> = last
-                .keys()
-                .filter(|name| !now.contains_key(*name))
-                .cloned()
-                .collect();
-            last = now;
+            let removed: Vec<Arc<str>> = if broken {
+                last.extend(now);
+                Vec::new()
+            } else {
+                due = Instant::now() + started.elapsed().saturating_mul(NET_RECHECK_COST_FACTOR);
+                std::mem::replace(&mut last, now).into_keys().collect()
+            };
             if upserts.is_empty() && removed.is_empty() {
                 continue;
             }
@@ -888,13 +772,12 @@ impl Job {
         }
     }
 
-    /// Sends the delta for `changes` in `dir`, if there is one. Stats only the changes the
-    /// notification didn't describe.
-    fn send_delta(&self, dir: &Path, changes: Vec<Change>, show_hidden: bool) {
+    fn send_delta(&self, dir: &Path, changes: Vec<Change>, show_hidden: bool) -> bool {
         let mut delta = Delta {
             upserts: Vec::new(),
             removed: Vec::new(),
         };
+        let mut unnamed = false;
         for change in changes {
             match change {
                 Change::Present(_, entry) if entry.concealed(show_hidden) => {
@@ -908,7 +791,8 @@ impl Job {
                 }
                 Change::Unknown(path) => {
                     if let Some(name) = path.file_name() {
-                        self.stat_into(&dir.join(name), show_hidden, &mut delta);
+                        let there = self.stat_into(&dir.join(name), show_hidden, &mut delta);
+                        unnamed |= !there && gone_unnamed(name);
                     }
                 }
             }
@@ -919,17 +803,15 @@ impl Job {
                 delta,
             });
         }
+        unnamed
     }
 
-    /// Adds what `full` is now to `delta`: the entry, or its removal if gone or hidden.
-    fn stat_into(&self, full: &Path, show_hidden: bool, delta: &mut Delta) {
+    fn stat_into(&self, full: &Path, show_hidden: bool, delta: &mut Delta) -> bool {
         let name = full
             .file_name()
             .map_or_default(|n| n.to_string_lossy().into_owned());
         match self.fs.stat(full) {
             Ok(entry) if !entry.concealed(show_hidden) => {
-                // Found under another spelling (the case changed, or a short 8.3 name): the
-                // item goes in under the name it has, and nothing stays under this one (#310).
                 match self.fs.listed_name(full) {
                     Some(listed) => {
                         delta.upserts.push(entry.renamed(&listed));
@@ -937,24 +819,24 @@ impl Job {
                     }
                     None => delta.upserts.push(entry),
                 }
+                true
             }
-            // Gone, or now hidden: remove from the list.
-            _ => delta.removed.push(name.into()),
+            found => {
+                delta.removed.push(name.into());
+                found.is_ok()
+            }
         }
     }
 }
 
-/// From this many entries on, how much room a list has matters: it grows as [`make_room`] says and
-/// gives back what it didn't need.
+fn gone_unnamed(name: &std::ffi::OsStr) -> bool {
+    crate::path::short_name_like(&name.to_string_lossy())
+}
+
 const BIG_LIST: usize = 2048;
-/// Room a big list keeps beyond its entries, so that files made later go in without copying it.
 const ROOM_LEFT: usize = 1024;
 
-/// Makes room in `entries` for one more. A big list gets four times the room it has instead of
-/// twice, so it is copied half as often on the way. Room not used yet costs little: the system
-/// gives the memory once it is written to.
 fn make_room(entries: &mut Vec<Entry>) {
-    /// Entries (16 MB of them) a list is given more room for at once; beyond, it doubles.
     const MOST: usize = 128 * 1024;
     let len = entries.len();
     if len >= BIG_LIST && len == entries.capacity() {
@@ -962,10 +844,8 @@ fn make_room(entries: &mut Vec<Entry>) {
     }
 }
 
-/// Localized message for an I/O error (common kinds get friendlier text).
 pub(crate) fn describe_io_error(err: &std::io::Error) -> String {
     use std::io::ErrorKind;
-    // An HRESULT (0x80070005) has no kind and no text of its own, only its number (#1069).
     if let Some(code) = err.raw_os_error()
         && crate::net::win32_code(code) != code
     {
@@ -983,11 +863,16 @@ pub(crate) fn describe_io_error(err: &std::io::Error) -> String {
     }
 }
 
-/// Re-sorts an existing snapshot (the UI calls this on a background executor).
 pub fn resort(entries: &[Entry], spec: SortSpec) -> Vec<Entry> {
     let mut v = entries.to_vec();
     spec.sort(&mut v);
     v
+}
+
+pub fn resort_at_once(entries: &[Entry], spec: SortSpec) -> Option<Vec<Entry>> {
+    static PACE: Pace = Pace::new(2_000);
+    PACE.fits(entries.len())
+        .then(|| PACE.time(entries.len(), || resort(entries, spec)))
 }
 
 #[cfg(test)]
@@ -1039,8 +924,27 @@ mod tests {
         })
     }
 
-    /// Core guarantee: with the file system hung forever, navigate still returns immediately,
-    /// later navigations get results, and the stale result is never sent after release.
+    #[test]
+    fn dropping_all_caches_forgets_network_listings() {
+        let (svc, _events) = service(FakeFs::new());
+        let path = PathBuf::from(r"\\server\share");
+        svc.cache.lock().put(
+            &path,
+            Cached {
+                entries: Arc::new(Vec::new()),
+                sorted_by: SortSpec::default(),
+                show_hidden: false,
+                rules: crate::entry::hidden_rules_version(),
+                hidden_count: 0,
+            },
+        );
+        assert!(svc.cache.lock().get(&path, false).is_some());
+
+        crate::droppable::drop_all();
+
+        assert!(svc.cache.lock().get(&path, false).is_none());
+    }
+
     #[test]
     fn hung_directory_never_blocks_caller_or_later_navigation() {
         let fs = FakeFs::new();
@@ -1065,7 +969,6 @@ mod tests {
         )));
         assert_eq!(complete_listing_of(&events, &fast), Some(3));
 
-        // Release the hung directory: the result is stale and must be dropped.
         fs.release(&hung);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(complete_listing_of(&events, &hung), None);
@@ -1077,16 +980,12 @@ mod tests {
         );
     }
 
-    /// Test probe: paths starting with `\\` are network locations; the test decides reachability.
-    /// The shares answer is the share list or a Windows error code; so is the answer to
-    /// reconnecting a mapped drive (`None`: nothing to reconnect), kept with the paths asked.
     struct FakeProbe(
         Mutex<crate::net::Reach>,
         Mutex<Result<Vec<crate::net::Share>, i32>>,
         Mutex<Reconnects>,
     );
 
-    /// The answer to reconnecting a mapped drive, and the paths it was asked for.
     type Reconnects = (Option<Result<(), i32>>, Vec<PathBuf>);
 
     impl NetProbe for FakeProbe {
@@ -1130,8 +1029,6 @@ mod tests {
         )
     }
 
-    /// A mapped drive Windows remembers but hasn't connected (after a restart) is reconnected
-    /// before listing; if that needs a sign-in, the "Sign in" button.
     #[test]
     fn an_unconnected_mapped_drive_is_reconnected_first() {
         let fs = FakeFs::new();
@@ -1157,8 +1054,6 @@ mod tests {
         )));
     }
 
-    /// Unreachable server: don't wait for the hung listing (OS timeout is tens of seconds);
-    /// fail right away and allow retry.
     #[test]
     #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn unreachable_server_fails_fast() {
@@ -1175,16 +1070,11 @@ mod tests {
             IoEvent::ListFailed { generation: g, kind: FailKind::Offline, .. } if *g == generation
         )));
         assert!(started.elapsed() < PROBE_GRACE + Duration::from_secs(1));
-        // The hung listing comes back later: failure was already reported, nothing more is sent.
         fs.release(&share);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(complete_listing_of(&events, &share), None);
     }
 
-    /// A probe that finds the server down at once (a firewall refusing Arke's own connections)
-    /// doesn't beat a listing Windows is still connecting for: the folder opens, no "can't
-    /// connect" (#1161). And once the probe was wrong about a server, it isn't asked about it
-    /// again: a slower listing there isn't cut short either.
     #[test]
     #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn a_probe_refused_at_once_waits_for_the_listing() {
@@ -1224,14 +1114,11 @@ mod tests {
         )));
     }
 
-    /// A name the probe can't resolve doesn't fail the folder: Windows' redirector may still
-    /// reach it (a NetBIOS-only name, or one in characters the probe mangled: #262).
     #[test]
     fn an_unresolved_name_waits_for_the_listing() {
         let fs = FakeFs::new();
         let share = PathBuf::from(r"\\文件服务器\共享文件夹");
         fs.insert_many(&share, 3);
-        // The listing takes a while (connecting), so the probe answers first.
         fs.hang(&share);
         let (svc, events, _) = network_service(
             Arc::clone(&fs) as Arc<dyn Fs>,
@@ -1255,7 +1142,6 @@ mod tests {
         );
     }
 
-    /// Local folders are neither probed nor remembered.
     #[test]
     fn local_folders_are_not_probed() {
         let fs = FakeFs::new();
@@ -1270,7 +1156,6 @@ mod tests {
         assert_eq!(complete_listing_of(&events, &local), Some(2));
     }
 
-    /// Visited network folders show their last contents first, even if the server hangs or is gone.
     #[test]
     #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn network_folders_show_their_last_contents_first() {
@@ -1284,7 +1169,6 @@ mod tests {
             e,
             IoEvent::Listing { complete: true, .. }
         )));
-        // No cached contents the first time.
         assert!(
             !events
                 .lock()
@@ -1292,7 +1176,6 @@ mod tests {
                 .any(|e| matches!(e, IoEvent::Listing { cached: true, .. }))
         );
 
-        // Revisit with the server hung: cached contents show up immediately.
         events.lock().clear();
         fs.hang(&share);
         let started = Instant::now();
@@ -1304,7 +1187,6 @@ mod tests {
         )));
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // Server down: failure reported (cached contents stay on screen).
         *probe.0.lock() = crate::net::Reach::Down;
         let generation = svc.navigate(share, opts(false));
         assert!(wait_for(&events, Duration::from_secs(3), |e| matches!(
@@ -1318,8 +1200,6 @@ mod tests {
         fs.release_all();
     }
 
-    /// No watch events for network folders and no polling: recheck (Arke regains focus) relists
-    /// and sends both additions and removals.
     #[test]
     fn network_folders_are_rechecked_on_request() {
         let fs = FakeFs::new();
@@ -1338,7 +1218,6 @@ mod tests {
             e,
             IoEvent::Listing { complete: true, .. }
         )));
-        // No watch event, only the server-side contents changed.
         fs.remove(&share, "old.txt");
         fs.add_file(&share, "new.txt", 5);
         let calls = fs.read_dir_calls();
@@ -1353,7 +1232,6 @@ mod tests {
                     && delta.removed.iter().any(|r| &**r == "old.txt")
                     && !delta.upserts.iter().any(|u| &*u.name == "keep.txt")
         )));
-        // After switching to a local folder the recheck no longer touches the network folder.
         svc.navigate(PathBuf::from(r"C:\elsewhere"), opts(false));
         std::thread::sleep(Duration::from_millis(300));
         let calls = fs.read_dir_calls();
@@ -1362,8 +1240,126 @@ mod tests {
         assert_eq!(fs.read_dir_calls(), calls);
     }
 
-    /// The list of a big folder has room for some new files, not for thousands that never come; the
-    /// list stays in memory as long as the folder is open.
+    struct FlakyShare {
+        inner: Arc<FakeFs>,
+        delay: Duration,
+        cut: std::sync::atomic::AtomicBool,
+    }
+
+    impl Fs for FlakyShare {
+        fn read_dir(&self, path: &Path) -> std::io::Result<crate::fs::DirIter> {
+            std::thread::sleep(self.delay);
+            let items = self.inner.read_dir(path)?;
+            if self.cut.load(Ordering::SeqCst) {
+                let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+                return Ok(Box::new(items.take(1).chain(std::iter::once(Err(lost)))));
+            }
+            Ok(items)
+        }
+        fn stat(&self, path: &Path) -> std::io::Result<Entry> {
+            self.inner.stat(path)
+        }
+        fn watch(
+            &self,
+            path: &Path,
+            cb: crate::fs::WatchCallback,
+        ) -> std::io::Result<Box<dyn Send>> {
+            self.inner.watch(path, cb)
+        }
+        fn read(&self, path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path, max)
+        }
+        fn read_head(&self, path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read_head(path, len)
+        }
+    }
+
+    fn changes_seen(events: &Mutex<Vec<IoEvent>>, name: &str, gone: &str) -> (bool, bool) {
+        let events = events.lock();
+        let deltas = || {
+            events.iter().filter_map(|e| match e {
+                IoEvent::Delta { delta, .. } => Some(delta),
+                _ => None,
+            })
+        };
+        (
+            deltas().any(|d| d.upserts.iter().any(|e| &*e.name == name)),
+            deltas().any(|d| d.removed.iter().any(|n| &**n == gone)),
+        )
+    }
+
+    #[test]
+    fn big_network_folders_are_rechecked_too_but_not_all_the_time() {
+        let fake = FakeFs::new();
+        let share = PathBuf::from(r"\\nas\share\big");
+        fake.insert_many(&share, 12_000);
+        let fs = FlakyShare {
+            inner: Arc::clone(&fake),
+            delay: Duration::from_millis(30),
+            cut: false.into(),
+        };
+        let (svc, events, _) = network_service(Arc::new(fs), crate::net::Reach::Up);
+        svc.navigate(share.clone(), opts(true));
+        let listed = |e: &IoEvent| matches!(e, IoEvent::Listing { complete: true, .. });
+        assert!(wait_for(&events, Duration::from_secs(5), listed));
+        let added = |name: &'static str| {
+            move |e: &IoEvent| {
+                matches!(e, IoEvent::Delta { delta, .. }
+                    if delta.upserts.iter().any(|e| &*e.name == name))
+            }
+        };
+        fake.add_file(&share, "one.txt", 1);
+        svc.recheck();
+        assert!(wait_for(&events, Duration::from_secs(5), added("one.txt")));
+
+        let since = Instant::now();
+        fake.add_file(&share, "two.txt", 1);
+        svc.recheck();
+        assert!(wait_for(&events, Duration::from_secs(20), added("two.txt")));
+        let waited = since.elapsed();
+        assert!(waited > Duration::from_millis(200), "after {waited:?}");
+    }
+
+    #[test]
+    fn a_recheck_that_breaks_off_removes_nothing() {
+        let fake = FakeFs::new();
+        let share = PathBuf::from(r"\\nas\share\cut");
+        fake.insert_many(&share, 50);
+        fake.add_file(&share, "zz gone.txt", 1);
+        let fs = Arc::new(FlakyShare {
+            inner: Arc::clone(&fake),
+            delay: Duration::ZERO,
+            cut: false.into(),
+        });
+        let (svc, events, _) =
+            network_service(Arc::clone(&fs) as Arc<dyn Fs>, crate::net::Reach::Up);
+        svc.navigate(share.clone(), opts(true));
+        let listed = |e: &IoEvent| matches!(e, IoEvent::Listing { complete: true, .. });
+        assert!(wait_for(&events, Duration::from_secs(5), listed));
+        fs.cut.store(true, Ordering::SeqCst);
+        svc.recheck();
+        std::thread::sleep(Duration::from_millis(300));
+        let removed =
+            |e: &IoEvent| matches!(e, IoEvent::Delta { delta, .. } if !delta.removed.is_empty());
+        assert!(!events.lock().iter().any(removed), "nothing was removed");
+
+        fs.cut.store(false, Ordering::SeqCst);
+        fake.remove(&share, "zz gone.txt");
+        fake.add_file(&share, "new.txt", 1);
+        svc.recheck();
+        assert!(wait_for(&events, Duration::from_secs(5), removed));
+        assert_eq!(
+            changes_seen(&events, "new.txt", "zz gone.txt"),
+            (true, true)
+        );
+        let gone = |e: &IoEvent| match e {
+            IoEvent::Delta { delta, .. } => delta.removed.len(),
+            _ => 0,
+        };
+        let gone: usize = events.lock().iter().map(gone).sum();
+        assert_eq!(gone, 1);
+    }
+
     #[test]
     fn a_big_list_keeps_little_spare_room() {
         const ITEMS: usize = 10_000;
@@ -1388,8 +1384,6 @@ mod tests {
         assert!(capacity > len, "room for new files");
     }
 
-    /// A big list grows in bigger steps, up to one of 128 K entries; a small one is left to `Vec`,
-    /// and a huge one doubles.
     #[test]
     fn a_growing_list_gets_room_in_bigger_steps() {
         let entry = Entry::new("a", EntryKind::File, 0, None, 0);
@@ -1405,11 +1399,8 @@ mod tests {
         }
     }
 
-    /// Slow directories send partial snapshots instead of making the user wait for the full read,
-    /// also when they only become slow after many items.
     #[test]
     fn slow_directory_streams_partial_snapshots() {
-        /// Takes 5 ms for each item from this one on.
         struct SlowIterFs(Arc<FakeFs>, usize);
         impl Fs for SlowIterFs {
             fn read(&self, _: &Path, _: u64) -> std::io::Result<Vec<u8>> {
@@ -1439,7 +1430,6 @@ mod tests {
                 self.0.watch(path, cb)
             }
         }
-        // The slow part takes ~500ms each time.
         for (count, slow_from) in [(100, 0), (700, 600)] {
             let fake = FakeFs::new();
             let dir = PathBuf::from(r"\\slow\share");
@@ -1483,7 +1473,6 @@ mod tests {
                 && delta.removed.iter().any(|r| &**r == "file_000000.txt")
         )));
 
-        // After navigating away the watcher must stop (drop guard).
         svc.cancel();
         let deadline = Instant::now() + Duration::from_secs(2);
         while fs.watcher_count(&dir) > 0 && Instant::now() < deadline {
@@ -1492,9 +1481,6 @@ mod tests {
         assert_eq!(fs.watcher_count(&dir), 0);
     }
 
-    /// A watched folder that doesn't change costs nothing: the watch thread sleeps until an event
-    /// or until the folder is left, instead of checking every 100 ms (each background tab used to
-    /// add these wakeups).
     #[test]
     fn idle_watch_does_not_poll_and_quits_when_left() {
         let fs = FakeFs::new();
@@ -1518,7 +1504,6 @@ mod tests {
             svc.wakeups() - before
         );
 
-        // Still reports changes right away.
         fs.add_file(&dir, "new.txt", 1);
         fs.emit_changed(&dir, &["new.txt"]);
         assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
@@ -1526,7 +1511,6 @@ mod tests {
             IoEvent::Delta { delta, .. } if delta.upserts.iter().any(|u| &*u.name == "new.txt")
         )));
 
-        // Leaving the folder wakes the thread to quit (well before any polling interval).
         let left = Instant::now();
         svc.navigate(PathBuf::from(r"C:\elsewhere"), opts(false));
         while fs.watcher_count(&dir) > 0 {
@@ -1538,8 +1522,6 @@ mod tests {
         }
     }
 
-    /// A panic in background work fails only that listing; it must not crash the app or leave
-    /// the UI loading forever.
     #[test]
     fn panic_in_listing_becomes_failure_event() {
         struct PanicFs;
@@ -1585,8 +1567,6 @@ mod tests {
         )));
     }
 
-    /// A path to a file (typed in full, from the command line) is reported as a file, not as a
-    /// listing failure; a missing path still fails.
     #[test]
     fn file_paths_are_reported_as_files() {
         let fs = FakeFs::new();
@@ -1623,8 +1603,6 @@ mod tests {
         )));
     }
 
-    /// A path through an archive file is answered with the place in the archive it means; one
-    /// through any other file, or a folder that is missing, still fails.
     #[test]
     #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn paths_through_an_archive_are_reported_as_places_in_it() {
@@ -1633,7 +1611,6 @@ mod tests {
         let fs = FakeFs::new();
         fs.insert_dir(r"C:\docs", vec![file("pack.zip"), file("a.txt")]);
         let (svc, events) = service(fs);
-        // With a separator at its end the archive is asked for as a folder, too.
         for (asked, inner) in [
             (r"photos\x", "/photos/x"),
             (r"photos\", "/photos"),
@@ -1656,7 +1633,6 @@ mod tests {
         }
     }
 
-    /// `\\server` lists the server's disk shares as folders; `$` shares count as hidden.
     #[test]
     fn servers_list_their_shares() {
         use crate::net::{STYPE_DISKTREE, Share};
@@ -1698,7 +1674,6 @@ mod tests {
                 if *g == generation && entries.len() == 2
         )));
 
-        // Not signed in: the "Sign in" button.
         *probe.1.lock() = Err(5);
         let generation = svc.navigate(server, opts(false));
         assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
@@ -1708,7 +1683,6 @@ mod tests {
         )));
     }
 
-    /// An unreachable server fails fast while its share list hangs.
     #[test]
     fn unreachable_server_share_list_fails_fast() {
         struct HungProbe;
@@ -1743,7 +1717,6 @@ mod tests {
         let _ = fs.read_dir(Path::new(r"C:\"));
     }
 
-    /// The list shown after everything received so far: the complete listing, then each delta.
     fn shown(events: &Events) -> Vec<String> {
         let mut model = DirModel::new(PathBuf::new(), 1, SortSpec::default());
         for e in events.lock().iter() {
@@ -1764,7 +1737,6 @@ mod tests {
         model.entries.iter().map(|e| e.name.to_string()).collect()
     }
 
-    /// Waits until the list shown is `want`; whether it got there.
     fn shows(events: &Events, want: &[&str]) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -1776,8 +1748,6 @@ mod tests {
         false
     }
 
-    /// #310: renamed to change only the case. Windows still finds the old spelling, so the item
-    /// must go in under the name it has now, and the old spelling must leave the list.
     #[test]
     fn a_rename_that_only_changes_case_leaves_one_item() {
         let fs = FakeFs::new();
@@ -1795,7 +1765,6 @@ mod tests {
         }
         fs.remove(&dir, "report.txt");
         fs.add_file(&dir, "Report.txt", 1);
-        // Only the old spelling is reported: the item is found under it all the same.
         fs.emit_changed(&dir, &["report.txt"]);
         assert!(
             shows(&events, &["Report.txt"]),
@@ -1805,7 +1774,6 @@ mod tests {
         svc.cancel();
     }
 
-    /// The same on the real file system, in the temp directory.
     #[test]
     fn real_fs_case_only_rename_leaves_one_item() {
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -1824,7 +1792,6 @@ mod tests {
         svc.cancel();
     }
 
-    /// Real file system: only touches the temp directory.
     #[test]
     fn real_fs_lists_and_watches_temp_dir() {
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -1850,8 +1817,6 @@ mod tests {
         svc.cancel();
     }
 
-    /// A file system whose watch describes changes (as NTFS's extended records do): the test
-    /// sends them, and counts the stats.
     struct Describing {
         inner: Arc<FakeFs>,
         stats: std::sync::atomic::AtomicUsize,
@@ -1891,7 +1856,6 @@ mod tests {
     }
 
     impl Describing {
-        /// Waits until the folder is watched, then sends `changes`.
         fn send(&self, changes: Vec<Change>) {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
@@ -1906,9 +1870,6 @@ mod tests {
         }
     }
 
-    /// Changes the notification described (a new file with its size, a deleted one, a file now
-    /// hidden) become a delta without any stat; the last change of a name is the one that counts;
-    /// a change it didn't describe is stat'ed as before.
     #[test]
     fn described_changes_need_no_stat() {
         const HIDDEN: u32 = 0x2;
@@ -1957,7 +1918,6 @@ mod tests {
         )));
         assert_eq!(fs.stats.load(Ordering::SeqCst), 0, "nothing was stat'ed");
 
-        // Not described: looked up.
         fake.remove(&dir, "file_000002.txt");
         fs.send(vec![Change::Unknown(dir.join("file_000002.txt"))]);
         assert!(
@@ -1969,8 +1929,73 @@ mod tests {
         svc.cancel();
     }
 
-    /// Many folders watched at once (tabs, panes, the tree) each get their own deltas from the
-    /// shared watch thread, and leaving one stops only its watch.
+    fn asks_for_relist(events: &Events) -> bool {
+        wait_for(events, Duration::from_secs(2), |e| {
+            matches!(e, IoEvent::NeedsRescan { .. })
+        })
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn an_item_gone_by_its_short_name_asks_for_a_relist() {
+        let dir = PathBuf::from(r"C:\w");
+        let change = |change: &dyn Fn(PathBuf) -> Change, name: &str| {
+            let fake = FakeFs::new();
+            fake.insert_many(&dir, 2);
+            let fs = Arc::new(Describing {
+                inner: fake,
+                stats: std::sync::atomic::AtomicUsize::new(0),
+                on_change: Mutex::new(None),
+            });
+            let (svc, events) = service(Arc::clone(&fs) as Arc<dyn Fs>);
+            svc.navigate(dir.clone(), opts(true));
+            fs.send(vec![change(dir.join(name))]);
+            (svc, events)
+        };
+        for described in [Change::Removed, Change::Unknown] {
+            let (_svc, events) = change(&described, "ALONGN~1.TXT");
+            assert!(asks_for_relist(&events), "{:?}", events.lock());
+            let (_svc, events) = change(&described, "~$file_000000.txt");
+            let sent = |e: &IoEvent| matches!(e, IoEvent::Delta { .. });
+            assert!(wait_for(&events, Duration::from_secs(2), sent));
+            assert!(
+                !events
+                    .lock()
+                    .iter()
+                    .any(|e| matches!(e, IoEvent::NeedsRescan { .. }))
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_file_shredded_by_its_short_path_asks_for_a_relist() {
+        use std::os::windows::ffi::OsStringExt as _;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows::core::PCWSTR;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a long name of a file.txt");
+        std::fs::write(&file, "secret").unwrap();
+        let long = crate::wide(file.as_os_str());
+        let mut buf = [0u16; crate::path::MAX_PATH];
+        // SAFETY: both buffers live through the call.
+        let len = unsafe { GetShortPathNameW(PCWSTR(long.as_ptr()), Some(&mut buf)) } as usize;
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        if short.file_name() == file.file_name() {
+            return;
+        }
+        let (svc, events) = service(Arc::new(RealFs));
+        svc.navigate(dir.path().to_path_buf(), opts(true));
+        assert!(shows(&events, &["a long name of a file.txt"]));
+        std::fs::write(dir.path().join("other.txt"), "x").unwrap();
+        assert!(shows(&events, &["a long name of a file.txt", "other.txt"]));
+        std::fs::write(&short, "000000").unwrap();
+        std::fs::write(&short, "").unwrap();
+        std::fs::remove_file(&short).unwrap();
+        assert!(asks_for_relist(&events), "{:?}", events.lock());
+        svc.cancel();
+    }
+
     #[test]
     fn many_watched_folders_share_the_watch_thread() {
         let fs = FakeFs::new();

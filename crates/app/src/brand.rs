@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Arke's mark in the UI: 16 px at the top of the sidebar and a larger one on the About page.
 //!
 //! The mark is multi-color, so it is a PNG (`cargo run -p genicon` renders it from the SVGs at 2x)
@@ -12,6 +16,10 @@ use crate::theme;
 #[cfg(not(target_os = "macos"))]
 static SMALL: LazyLock<Arc<Image>> =
     LazyLock::new(|| png(include_bytes!("../assets/brand/arke-32.png")));
+#[cfg(target_os = "macos")]
+static LARGE: LazyLock<Arc<Image>> =
+    LazyLock::new(|| png(include_bytes!("../assets/brand/marke-128.png")));
+#[cfg(not(target_os = "macos"))]
 static LARGE: LazyLock<Arc<Image>> =
     LazyLock::new(|| png(include_bytes!("../assets/brand/arke-96.png")));
 
@@ -30,6 +38,11 @@ pub(crate) fn sidebar_mark() -> impl IntoElement {
         .ml(theme::s_4())
         .mr(theme::s_8())
         .child(img(SMALL.clone()).size(theme::icon()))
+}
+
+/// The mark in a drawn Arke window, `size` wide (the welcome page's pictures).
+pub(crate) fn drawn_mark(size: gpui::Pixels) -> impl IntoElement {
+    img(LARGE.clone()).size(size).flex_none()
 }
 
 /// About page mark, shown next to the app name and version. 62 px: the drawing sits within its

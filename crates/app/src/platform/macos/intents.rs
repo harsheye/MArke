@@ -1,4 +1,3 @@
-//! The packaged Mac app links the Swift App Intent and Core Spotlight bridge.
 use crate::{explorer::Services, global_search::GlobalSearch, open_request};
 use arke_core::{index_query::NameMatch, takeover::Target};
 use gpui::App;
@@ -18,6 +17,7 @@ unsafe extern "C" {
     fn marke_options();
     fn marke_quick_search();
     fn marke_window_switcher();
+    fn marke_keyboard(action: u8) -> u8;
     fn marke_configure_switcher(mode: i32, previews: bool);
     fn marke_switcher_accessible() -> bool;
     fn marke_switcher_callback(handler: extern "C" fn(i32, bool));
@@ -32,6 +32,8 @@ unsafe extern "C" {
         win_e_enabled: bool,
     );
     fn marke_record(save: extern "C" fn(*const c_char));
+    fn marke_service_mode(mode: i32);
+    fn marke_service_shortcuts() -> u8;
     fn marke_registered() -> bool;
     fn marke_state() -> i32;
     fn marke_sync(json: *const c_char);
@@ -40,7 +42,10 @@ unsafe extern "C" {
 static INBOX: OnceLock<flume::Sender<(String, u8)>> = OnceLock::new();
 
 extern "C" fn receive(value: *const c_char, item: u8) {
-    // Swift keeps the UTF-8 buffer alive throughout this callback.
+    if value.is_null() {
+        return;
+    }
+    // SAFETY: The native caller keeps the non-null NUL-terminated string alive through this call.
     let text = unsafe { CStr::from_ptr(value) }
         .to_string_lossy()
         .into_owned();
@@ -50,20 +55,24 @@ extern "C" fn receive(value: *const c_char, item: u8) {
 }
 
 pub(crate) fn install_viewer() {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_install_viewer() }
 }
 
 pub(crate) fn is_viewer() -> bool {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     !cfg!(test) && unsafe { marke_is_viewer() }
 }
 
 pub(crate) fn set_viewer(active: bool) {
     if !cfg!(test) {
+        // SAFETY: The native viewer preference takes a Boolean by value.
         unsafe { marke_set_viewer(active) }
     }
 }
 
 pub(crate) fn registered() -> bool {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_registered() }
 }
 
@@ -71,6 +80,10 @@ static KEYS: OnceLock<flume::Sender<String>> = OnceLock::new();
 
 pub(crate) fn record() {
     extern "C" fn save(value: *const c_char) {
+        if value.is_null() {
+            return;
+        }
+        // SAFETY: The native caller keeps the non-null NUL-terminated string alive through this call.
         let value = unsafe { CStr::from_ptr(value) }
             .to_string_lossy()
             .into_owned();
@@ -78,11 +91,10 @@ pub(crate) fn record() {
             let _ = tx.send(value);
         }
     }
+    // SAFETY: The registered callback has static lifetime and uses a thread-safe channel.
     unsafe { marke_record(save) };
 }
 
-// Native Quick Search opens documents with Launch Services. Revalidate cached
-// paths against the same current roots and volume identities as intent actions.
 static QUICK_SETTINGS: std::sync::RwLock<Option<crate::settings::Settings>> =
     std::sync::RwLock::new(None);
 
@@ -99,8 +111,6 @@ fn allowed(settings: &crate::settings::Settings, path: &std::path::Path) -> bool
         && path.canonicalize().ok().as_deref() == Some(path)
 }
 
-// Standard launch locations are separate from recursive document indexing.
-// Only accept immediate app bundles, respecting explicit exclusions.
 fn launcher_roots() -> [PathBuf; 4] {
     [
         PathBuf::from("/Applications"),
@@ -125,8 +135,6 @@ fn launcher_app(settings: &crate::settings::Settings, path: &std::path::Path) ->
         && path.canonicalize().ok().as_deref() == Some(path)
 }
 
-/// Application requests in both search views include standard launch locations
-/// even when their contents are outside the recursive document index.
 pub(crate) fn supplement_apps(
     query: &arke_core::index_query::Query,
     hits: &mut Vec<arke_core::index::IndexHit>,
@@ -134,7 +142,10 @@ pub(crate) fn supplement_apps(
     cancel: &AtomicBool,
 ) {
     use arke_core::index_query::TypeFilter;
-    if !query.types.contains(&TypeFilter::Executable) || hits.len() >= limit {
+    if !query.tags.is_empty()
+        || !query.types.contains(&TypeFilter::Executable)
+        || hits.len() >= limit
+    {
         return;
     }
     let Some(settings) = QUICK_SETTINGS.read().ok().and_then(|s| s.clone()) else {
@@ -188,7 +199,7 @@ pub(crate) fn supplement_apps(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn marke_quick_allowed(path: *const c_char) -> bool {
-    // Swift owns the NUL-terminated path for this call.
+    // SAFETY: The native caller keeps the non-null NUL-terminated string alive through this call.
     let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
         return false;
     };
@@ -202,40 +213,119 @@ unsafe extern "C" fn marke_quick_allowed(path: *const c_char) -> bool {
     })
 }
 
-fn configure(s: &crate::settings::Settings) {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum ServiceMode {
+    Stopped = -1,
+    #[default]
+    Automatic = 0,
+    Running = 1,
+}
+
+impl gpui::Global for ServiceMode {}
+
+impl ServiceMode {
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub(crate) fn resident(self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::Stopped => false,
+            Self::Automatic => login_status() == 1,
+        }
+    }
+
+    pub(crate) fn warning(self, settings: &crate::settings::Settings) -> Option<&'static str> {
+        if self == Self::Stopped || cfg!(test) {
+            return None;
+        }
+        // SAFETY: the native query reads the shortcut handles on the main thread and returns flags by value.
+        let flags = unsafe { marke_service_shortcuts() };
+        if settings.mac_window_switcher.is_enabled() && flags & 2 == 0 {
+            Some(
+                "Option-Tab is unavailable. Check Accessibility in System Settings, then restart the service.",
+            )
+        } else if settings.mac_quick_enabled && settings.global_search && flags & 1 == 0 {
+            Some("Quick Search could not register its shortcut. Choose another shortcut below.")
+        } else if settings.mac_win_e_enabled && flags & 4 == 0 {
+            Some("⌘E is unavailable. Check for a shortcut conflict, then restart the service.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn apply(self, cx: &mut App) {
+        cx.set_global(self);
+        if !cfg!(test) {
+            let store = crate::settings::SettingsStore::global(cx);
+            // SAFETY: the Swift entry point runs on the app thread and takes a scalar mode.
+            unsafe { marke_service_mode(self as i32) }
+            configure(&store.read(cx).settings, self);
+        }
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn restart(cx: &mut App) {
+        Self::Stopped.apply(cx);
+        Self::Running.apply(cx);
+    }
+}
+
+fn configure(s: &crate::settings::Settings, mode: ServiceMode) {
+    let active = mode != ServiceMode::Stopped;
     if let Ok(mut snapshot) = QUICK_SETTINGS.write() {
-        *snapshot = Some(s.clone());
+        *snapshot = active.then(|| s.clone());
     }
     let key = CString::new(s.mac_quick_key.as_str()).unwrap_or_default();
     let scope = u8::from(s.mac_quick_files)
         | (u8::from(s.mac_quick_folders) << 1)
         | (u8::from(s.mac_quick_volumes) << 2);
+    // SAFETY: Swift copies the shortcut from key before this call returns.
     unsafe {
-        marke_configure_quick(s.mac_quick_enabled && s.global_search, key.as_ptr(), scope);
+        marke_configure_quick(
+            active && s.mac_quick_enabled && s.global_search,
+            key.as_ptr(),
+            scope,
+        );
+    }
+    // SAFETY: settings are passed by value to the linked Swift function.
+    unsafe {
         marke_configure_quick_extra(
-            s.mac_clipboard_enabled,
+            active && s.mac_clipboard_enabled,
             s.mac_clipboard_limit,
             s.mac_quick_glass_style,
             s.mac_quick_tiles,
             s.mac_quick_compact_empty,
             s.mac_quick_previews,
-            s.mac_win_e_enabled,
+            active && s.mac_win_e_enabled,
         );
+    }
+    // SAFETY: mode is encoded by the shared enum and both parameters are values.
+    unsafe {
         marke_configure_switcher(s.mac_window_switcher.as_raw(), s.mac_window_previews);
     }
 }
 
 pub(crate) fn switcher_accessible() -> bool {
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     !cfg!(test) && unsafe { marke_switcher_accessible() }
 }
 
+/// Query, disable, enable or edit the keyboard service on the AppKit thread.
+pub(crate) fn keyboard(action: u8) -> u8 {
+    // SAFETY: Only scalar values cross this synchronous main-thread boundary.
+    if cfg!(test) { 0 } else { unsafe { marke_keyboard(action) } }
+}
+
 pub(crate) fn window_switcher() {
-    // The menu dispatches on the AppKit main thread.
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_window_switcher() }
 }
 
 pub(crate) fn quick_search() {
-    // Swift defers presentation until GPUI has finished dispatching the menu.
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_quick_search() }
 }
 
@@ -246,7 +336,7 @@ pub(crate) fn setup_tour(cx: &mut App) {
     let store = crate::settings::SettingsStore::global(cx);
     let s = &store.read(cx).settings;
     let key = CString::new(s.mac_quick_key.as_str()).unwrap_or_default();
-    // Swift copies the shortcut before scheduling the modal on the main queue.
+    // SAFETY: The tour copies the shortcut C string while key is alive.
     unsafe {
         marke_setup_tour(
             s.mac_window_switcher.as_raw(),
@@ -275,9 +365,9 @@ fn apply_setup(text: &str, cx: &mut App) {
             |s| {
                 s.onboarding_done = true;
                 if let Some(choice) = &choices {
-                    s.mac_window_switcher = crate::settings::WindowSwitcherMode::from_raw(choice.mode);
+                    s.mac_window_switcher =
+                        crate::settings::WindowSwitcherMode::from_raw(choice.mode);
                     s.mac_win_e_enabled = choice.launch;
-                    // An existing independent in-app index survives disabling the shortcut.
                     if choice.quick || s.global_search {
                         s.mac_quick_enabled = choice.quick;
                     }
@@ -313,7 +403,7 @@ pub(crate) fn reopen() {
 }
 
 pub(crate) fn options() {
-    // Called on the AppKit main thread by the menu.
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_options() }
 }
 
@@ -322,12 +412,14 @@ pub(crate) fn start(cx: &mut App, services: Services) {
     if INBOX.set(tx).is_err() {
         return;
     }
-    // All Swift entry points run on the GPUI main thread.
+    // SAFETY: The registered callback has static lifetime and uses a thread-safe channel.
     unsafe { marke_start(receive) };
     let store = crate::settings::SettingsStore::global(cx);
-    configure(&store.read(cx).settings);
-    cx.observe(&store, |store, cx| configure(&store.read(cx).settings))
-        .detach();
+    configure(&store.read(cx).settings, ServiceMode::current(cx));
+    cx.observe(&store, |store, cx| {
+        configure(&store.read(cx).settings, ServiceMode::current(cx))
+    })
+    .detach();
     let sw_store = store.clone();
     let (key_tx, key_rx) = flume::unbounded();
     let _ = KEYS.set(key_tx);
@@ -347,6 +439,7 @@ pub(crate) fn start(cx: &mut App, services: Services) {
     }
     let (sw_tx, sw_rx) = flume::unbounded();
     let _ = SWITCHER_SAVES.set(sw_tx);
+    // SAFETY: The static callback receives only scalar switcher settings.
     unsafe { marke_switcher_callback(save_switcher) };
     cx.spawn(async move |cx| {
         while let Ok((mode, previews)) = sw_rx.recv_async().await {
@@ -395,8 +488,6 @@ pub(crate) fn start(cx: &mut App, services: Services) {
                     cx.activate(true);
                     return;
                 }
-                // A Finder reveal is a navigation request, independent of the search
-                // index. Never launch an item or add its folder to the index.
                 if item == 4 {
                     if let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&text)
                         && let Some(folder) = paths.first().and_then(|p| p.parent())
@@ -411,7 +502,6 @@ pub(crate) fn start(cx: &mut App, services: Services) {
                     return;
                 }
                 let path = PathBuf::from(text);
-                // SearchAction.folder comes from a local Open Documents event.
                 if item == 5 {
                     if path.is_absolute() {
                         open_request::open_target(cx, &services, Target::Folder(path), &[], None);
@@ -425,8 +515,6 @@ pub(crate) fn start(cx: &mut App, services: Services) {
                 {
                     return;
                 }
-                // Quick Search opens ordinary files directly. Spotlight's Open in
-                // Marke action continues to select them in their parent folder.
                 if item == 3 || (item == 2 && path.is_file()) {
                     if let Err(error) = super::open(&path, item == 3) {
                         log::warn!("Quick Search could not open item: {error}");
@@ -444,8 +532,10 @@ pub(crate) fn start(cx: &mut App, services: Services) {
     cx.spawn(async move |cx| {
         let mut previous = None;
         loop {
+            // SAFETY: The linked native function takes no arguments and retains no Rust references.
             let state = unsafe { marke_state() };
             if state == 1 {
+                // SAFETY: A null payload explicitly requests clearing the native index.
                 unsafe { marke_sync(std::ptr::null()) };
                 previous = None;
             } else if state >= 2 {
@@ -494,7 +584,7 @@ pub(crate) fn start(cx: &mut App, services: Services) {
                         .await;
                     let current = cx.update(|cx| GlobalSearch::local_service(cx));
                     if current.as_ref().map(|s| Arc::as_ptr(s) as usize) == key.map(|k| k.0) {
-                        // Swift decodes the JSON synchronously before scheduling index writes.
+                        // SAFETY: The bridge copies the JSON C string before returning.
                         unsafe { marke_sync(json.as_ptr()) };
                         previous = Some(key);
                     }
@@ -506,23 +596,23 @@ pub(crate) fn start(cx: &mut App, services: Services) {
     .detach();
 }
 
-// Swift's entity picker calls this on its search actor, away from the UI thread.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn marke_matches(query: *const c_char, scope: u8) -> *mut c_char {
+    // SAFETY: The native caller keeps the non-null NUL-terminated string alive through this call.
     let Ok(query) = (unsafe { CStr::from_ptr(query) }).to_str() else {
         return std::ptr::null_mut();
     };
     if query.len() > 1024 || query.trim().is_empty() {
         return std::ptr::null_mut();
     }
-    // Rank contextual folder queries over a wider set before trimming the picker.
     let kind = scope >> 3;
     let limit = if scope != 7 || query.split_whitespace().nth(1).is_some() {
         1024
     } else {
         25
     };
-    let Ok(hits) = crate::global_search::search_published(query, limit, &AtomicBool::new(false))
+    let Ok((hits, _)) =
+        crate::global_search::search_published(query, limit, &AtomicBool::new(false))
     else {
         return std::ptr::null_mut();
     };
@@ -556,12 +646,13 @@ unsafe extern "C" fn marke_matches(query: *const c_char, scope: u8) -> *mut c_ch
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn marke_release(result: *mut c_char) {
-    // The Swift caller releases exactly once, after copying the JSON.
+    if result.is_null() {
+        return;
+    }
+    // SAFETY: Swift returns the unique pointer from into_raw exactly once.
     drop(unsafe { CString::from_raw(result) });
 }
 
-// The operating system owns this preference. Read it back on the Settings page
-// so external changes and pending approvals are reflected in the switch.
 unsafe extern "C" {
     fn marke_login_status() -> i32;
     fn marke_login_set(enabled: bool);
@@ -571,11 +662,13 @@ pub(crate) fn login_status() -> i32 {
     if cfg!(test) {
         return 0;
     }
+    // SAFETY: The linked native function takes no arguments and retains no Rust references.
     unsafe { marke_login_status() }
 }
 
 pub(crate) fn set_login(enabled: bool) {
     if !cfg!(test) {
+        // SAFETY: The native login preference takes a Boolean by value.
         unsafe { marke_login_set(enabled) }
     }
 }

@@ -3277,7 +3277,7 @@ settings.sidebar_peek_edge:
   sk: Len pri ľavom okraji okna
   cs: Jen u levého okraje okna
 settings.sidebar_follow:
-  en: Open This PC to the current folder
+  en: Expand the sidebar to the current folder
   zh-TW: 此電腦跟著目前資料夾展開
   zh-CN: 此电脑随当前文件夹展开
   de: Dieser PC bis zum aktuellen Ordner aufklappen

@@ -7,12 +7,13 @@
 <key>CFBundleIdentifier</key><string>local.doomsday.Arke</string>
 <key>CFBundleIconFile</key><string>Arke.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.14.0</string>
+<key>CFBundleVersion</key><string>153</string>
+<key>CFBundleShortVersionString</key><string>0.15.3</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSDownloadsFolderUsageDescription</key><string>Browse Downloads and index folders you select.</string>
 <key>NSDesktopFolderUsageDescription</key><string>Browse your Desktop and index folders you select.</string>
 <key>NSDocumentsFolderUsageDescription</key><string>Browse Documents and index folders you select.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Browse files on connected disks and index folders you select.</string>
-<key>NSNetworkVolumesUsageDescription</key><string>Browse mounted network shares you open in Arke.</string>
+<key>NSNetworkVolumesUsageDescription</key><string>Browse mounted network shares you open in Marke.</string>
 </dict></plist>

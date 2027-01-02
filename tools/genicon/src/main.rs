@@ -1,18 +1,7 @@
-//! Generates Arke's icons:
-//!
-//!   cargo run -p genicon
-//!
-//! Reads `crates/app/assets/brand/arke.svg` (large sizes, detailed) and `arke-small.svg` (40 px
-//! and below: solid, no gradients or shadows, aligned to a 32 px grid so the taskbar and
-//! notification area stay crisp), and writes
-//! - `crates/app/assets/brand/arke.ico`: the exe icon (taskbar, title bar, Explorer), multi-size
-//! - `crates/app/assets/brand/arke-32.png`: the sidebar mark (16 px at 2x, small design)
-//! - `crates/app/assets/brand/arke-96.png`: the About page mark (48 px at 2x)
-//! - `installer/wizard-*.bmp`: the installer's images (`installer/arke.iss`) at 100%-200% scaling,
-//!   32-bit with transparency so the wizard's light and dark backgrounds show through
-//! - `packaging/linux/icons/arke-<size>.png`: the Linux tarball's and packages' icons
-//!
-//! The outputs are committed; rerun only after changing the SVGs.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 
 #![expect(
     clippy::print_stdout,
@@ -24,9 +13,7 @@ use std::path::Path;
 
 use resvg::{tiny_skia, usvg};
 
-/// Sizes Windows uses (16/24/32/48 at 100%-300% scaling, plus large icons).
 const ICO_SIZES: [u32; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
-/// Below this size the small variant is used.
 const SMALL_MAX: u32 = 40;
 
 fn render(tree: &usvg::Tree, size: u32) -> tiny_skia::Pixmap {
@@ -40,7 +27,6 @@ fn render(tree: &usvg::Tree, size: u32) -> tiny_skia::Pixmap {
     pixmap
 }
 
-/// tiny-skia uses premultiplied alpha; ico and PNG want straight RGBA.
 fn straight_rgba(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
     pixmap
         .pixels()
@@ -53,8 +39,6 @@ fn straight_rgba(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
 }
 
 fn main() {
-    // Preview: `cargo run -p genicon -- preview <svg> <out dir>` writes PNGs at a few taskbar
-    // sizes for comparing designs.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("preview") && args.len() == 3 {
         let svg = std::fs::read(&args[1]).expect("read SVG");
@@ -85,8 +69,6 @@ fn main() {
     let file = std::fs::File::create(root.join("arke.ico")).expect("write arke.ico");
     dir.write(file).expect("write arke.ico");
 
-    // In-app marks at 2x: the sidebar's 16 px mark uses the small design, the About page's 48 px
-    // mark the detailed one.
     for (name, source, size) in [("arke-32.png", &small, 32), ("arke-96.png", &tree, 96)] {
         let png = render(source, size);
         let image = ico::IconImage::from_rgba_data(size, size, straight_rgba(&png));
@@ -98,12 +80,8 @@ fn main() {
     println!("generated {}", root.display());
 }
 
-/// The icon theme sizes of the Linux tarball and packages (`packaging/linux/bundle.sh`), next to
-/// the scalable `arke.svg`; the same sizes Arke's own menu entry writes
-/// (`arke_platform::linux::desktop_entry::ICON_SIZES`).
 const LINUX_ICON_SIZES: [u32; 3] = [48, 128, 256];
 
-/// `packaging/linux/icons/arke-<size>.png`.
 fn linux_icons(tree: &usvg::Tree) {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux/icons");
     std::fs::create_dir_all(&out).expect("create packaging/linux/icons/");
@@ -115,7 +93,6 @@ fn linux_icons(tree: &usvg::Tree) {
     }
 }
 
-/// Inno Setup's scaling steps; its images come in one file per step.
 const SCALES: [(u32, &str); 5] = [
     (100, "100"),
     (125, "125"),
@@ -124,8 +101,6 @@ const SCALES: [(u32, &str); 5] = [
     (200, "200"),
 ];
 
-/// The wizard's images: the mark in the corner of inner pages (55 px at 100%) and the side panel of
-/// the first and last page (164x314 at 100%) with the mark near the top.
 fn installer_images(tree: &usvg::Tree) {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer");
     std::fs::create_dir_all(&out).expect("create installer/");
@@ -147,7 +122,6 @@ fn installer_images(tree: &usvg::Tree) {
     }
 }
 
-/// A 32-bit bottom-up BMP with straight alpha (`WizardImageAlphaFormat=defined`).
 fn write_bmp(path: &Path, pixmap: &tiny_skia::Pixmap) {
     let (w, h) = (pixmap.width(), pixmap.height());
     let rgba = straight_rgba(pixmap);
@@ -166,7 +140,7 @@ fn write_bmp(path: &Path, pixmap: &tiny_skia::Pixmap) {
     bytes.extend_from_slice(&h32.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes());
     bytes.extend_from_slice(&32u16.to_le_bytes());
-    bytes.extend_from_slice(&[0; 4]); // BI_RGB
+    bytes.extend_from_slice(&[0; 4]);
     bytes.extend_from_slice(&u32::try_from(data_len).expect("fits").to_le_bytes());
     bytes.extend_from_slice(&[0; 16]);
     for y in (0..h as usize).rev() {

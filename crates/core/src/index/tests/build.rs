@@ -1,4 +1,7 @@
-//! Tests of building an index: walks, listings, refreshes and what is skipped.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 
 use std::sync::atomic::Ordering;
 
@@ -13,33 +16,30 @@ use crate::journal::{Journal, LISTED_ROOT, Listed};
 fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
     const DIR: u32 = 0x10;
     let listing = vec![
-        listed(LISTED_ROOT, "Users", DIR, 0),              // 0
-        listed(LISTED_ROOT, "$Recycle.Bin", DIR | 0x6, 0), // 1
-        listed(LISTED_ROOT, "pagefile.sys", 0x26, 4096),   // 2
-        listed(0, "me", DIR, 0),                           // 3
-        listed(1, "deleted.txt", 0x20, 1),                 // 4: in recycle bin, skipped
-        listed(3, "proj", DIR, 0),                         // 5
+        listed(LISTED_ROOT, "Users", DIR, 0),
+        listed(LISTED_ROOT, "$Recycle.Bin", DIR | 0x6, 0),
+        listed(LISTED_ROOT, "pagefile.sys", 0x26, 4096),
+        listed(0, "me", DIR, 0),
+        listed(1, "deleted.txt", 0x20, 1),
+        listed(3, "proj", DIR, 0),
         Listed {
             link: true,
-            ..listed(3, "link", DIR | 0x400, 0) // 6
+            ..listed(3, "link", DIR | 0x400, 0)
         },
-        listed(3, "OneDrive-placeholder", DIR | 0x0040_0000, 0), // 7: cloud, entered (#827)
-        // proj's children span several batches (3 per batch): recognizing target as a build
-        // folder needs Cargo.toml.
-        listed(5, "src", DIR, 0),              // 8
-        listed(5, "target", DIR, 0),           // 9
-        listed(5, "README.md", 0x20, 10),      // 10
-        listed(5, "Cargo.toml", 0x20, 20),     // 11
-        listed(6, "inside-link.txt", 0x20, 1), // 12
-        listed(7, "cloud.txt", 0x20, 1),       // 13
-        listed(8, "main.rs", 0x20, 30),        // 14
-        listed(9, "debug", DIR, 0),            // 15
-        listed(15, "arke.exe", 0x20, 1),       // 16
+        listed(3, "OneDrive-placeholder", DIR | 0x0040_0000, 0),
+        listed(5, "src", DIR, 0),
+        listed(5, "target", DIR, 0),
+        listed(5, "README.md", 0x20, 10),
+        listed(5, "Cargo.toml", 0x20, 20),
+        listed(6, "inside-link.txt", 0x20, 1),
+        listed(7, "cloud.txt", 0x20, 1),
+        listed(8, "main.rs", 0x20, 30),
+        listed(9, "debug", DIR, 0),
+        listed(15, "arke.exe", 0x20, 1),
     ];
     let journal = crate::journal::FakeJournal::new(1);
     journal.set_listing(r"C:\", listing);
     let fs = FakeFs::new();
-    // Only D:\ is walked; FakeFs has nothing for C:\, so anything there came from the listing.
     fs.insert_dir(r"D:\", vec![file("walked.txt")]);
     let build = |list: Lister| {
         Index::build_listed(
@@ -49,11 +49,10 @@ fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
             &AtomicBool::new(false),
             &BuildProgress::default(),
             &|| {},
-            // Excluded folders are skipped in the listing too.
             &BuildRules {
                 skip_build_dirs: true,
                 excluded: vec![PathBuf::from(r"c:\users\me\proj\SRC")],
-                max_items: None,
+                ..BuildRules::default()
             },
             list,
         )
@@ -83,11 +82,8 @@ fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
     let hits = find(&index, "README", 1, true);
     assert_eq!((hits[0].size, hits[0].is_dir), (10, false));
     assert!(hits[0].modified.is_some());
-    // System+hidden files are still marked hidden.
     assert!(find(&index, "pagefile", 1, false).is_empty());
 
-    // Failure midway: partial additions removed and the root is walked instead (nothing to
-    // walk for C:\ here, so only the root remains).
     let j = journal;
     let index = build(&move |root, sink| {
         let mut n = 0;
@@ -97,7 +93,6 @@ fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
         })
     });
     assert_eq!(all_paths(&index), [r"C:\", r"D:\", r"D:\walked.txt"]);
-    // The name pool shrank too, so dedup never points into the removed span.
     let mut pool = Names::default();
     for name in [r"C:\", r"D:\", "walked.txt"] {
         push_entry(&mut pool, name);
@@ -105,8 +100,6 @@ fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
     assert_eq!(&*index.names, &*pool);
 }
 
-/// A NAS share's snapshots are each a full copy of the share: walking them never ends on a
-/// share with many snapshots. They, the NAS recycle bin and thumbnail folders aren't entered.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn skips_nas_snapshots_recycle_bins_and_thumbnails() {
@@ -150,13 +143,10 @@ fn skips_nas_snapshots_recycle_bins_and_thumbnails() {
     );
 }
 
-/// Records which folders are listed.
 struct Listings {
     fs: Arc<FakeFs>,
     listed: parking_lot::Mutex<Vec<String>>,
-    /// Folders that can't be listed.
     failing: Vec<String>,
-    /// Folders whose listing breaks off with an error after what it has.
     broken: Vec<String>,
 }
 
@@ -199,7 +189,6 @@ impl Fs for Listings {
     }
 }
 
-/// A folder last changed at Unix second `secs`.
 fn dir_at(name: &str, secs: u64) -> Entry {
     Entry::new(
         name,
@@ -210,9 +199,6 @@ fn dir_at(name: &str, secs: u64) -> Entry {
     )
 }
 
-/// The share used by the refresh tests. `later`: a file added to `changed` and to
-/// `parent\deep` (their times move; `parent`'s own time doesn't), and a file in `same` grown
-/// in place, which no folder time shows.
 fn refresh_share(later: bool) -> Arc<FakeFs> {
     let share = REFRESH_SHARE;
     let fs = FakeFs::new();
@@ -251,8 +237,6 @@ fn refresh_share(later: bool) -> Arc<FakeFs> {
 
 const REFRESH_SHARE: &str = r"\\nas\s";
 
-/// Builds (or with `old`, refreshes) through `fs`: the index, the folders listed (sorted)
-/// and the progress.
 fn walk_recorded(
     fs: &Listings,
     old: Option<(&Index, &[PathBuf])>,
@@ -283,9 +267,6 @@ fn at(rel: &str) -> String {
     format!(r"{REFRESH_SHARE}{rel}")
 }
 
-/// A rewalk lists again only what may have changed: every folder with subfolders, folders
-/// whose time changed, and empty ones (a folder that couldn't be listed looks empty). A
-/// bottom-level folder with the same time keeps what the last walk found.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn refresh_lists_only_folders_that_may_have_changed() {
@@ -312,10 +293,6 @@ fn refresh_lists_only_folders_that_may_have_changed() {
     assert_eq!(size_of(&fresh, "a.txt"), Some(99));
 }
 
-/// A folder whose listing broke off partway isn't trusted to be skipped next time; neither
-/// are folders changes were seen in, folders that are reparse points (DFS links, which may
-/// never change their time) or folders changed close to the last walk (the server's clock
-/// may be off).
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn refresh_lists_again_what_it_cannot_trust() {
@@ -365,9 +342,6 @@ fn refresh_lists_again_what_it_cannot_trust() {
     );
 }
 
-/// A folder that can't be listed during a refresh keeps what the last walk found below it;
-/// a root that can't be listed (the share is offline) is reported, so the caller keeps the
-/// index it has.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn refresh_keeps_what_it_cannot_list() {
@@ -384,8 +358,6 @@ fn refresh_keeps_what_it_cannot_list() {
     assert!(Index::roots_failed(&progress));
 }
 
-/// While a first build runs, a copy of it is published only once it has grown by a quarter,
-/// so copies don't pile up.
 #[test]
 fn partial_copies_wait_for_the_walk_to_grow() {
     let progress = BuildProgress::default();
@@ -412,10 +384,6 @@ fn partial_copies_wait_for_the_walk_to_grow() {
     assert_eq!(progress.partial.lock().as_ref().map(|p| p.len()), Some(131));
 }
 
-/// A cloud placeholder file is marked in the index (the pruned bit, which otherwise only
-/// folders carry) and stays marked through a save and load, a refresh (a folder taken over and
-/// one listed again) and a merge of changes; a change seen since says what it is now, also
-/// through a saved overlay.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn cloud_placeholders_survive_save_refresh_and_merge() {
@@ -449,9 +417,9 @@ fn cloud_placeholders_survive_save_refresh_and_merge() {
         false,
     );
     let cancel = AtomicBool::new(false);
-    let clouds = |index: &Index, overlay: &Overlay| -> Vec<String> {
+    let clouds = |index: &Index, delta: Option<&Delta>| -> Vec<String> {
         let (items, unindexed) =
-            collect_under(index, Path::new(r"C:\"), overlay, false, &cancel).unwrap();
+            collect_under(index, Path::new(r"C:\"), delta, false, &cancel).unwrap();
         assert!(unindexed.is_empty(), "a placeholder isn't a pruned folder");
         let mut out: Vec<String> = items
             .into_iter()
@@ -461,14 +429,14 @@ fn cloud_placeholders_survive_save_refresh_and_merge() {
         out.sort();
         out
     };
-    let none = Overlay::default();
+    let none = None;
     let before = [r"kept\a.txt", r"listed\c.txt"];
-    assert_eq!(clouds(&index, &none), before);
+    assert_eq!(clouds(&index, none), before);
 
     let mut bytes = Vec::new();
     index.write_to(&mut bytes).unwrap();
     let loaded = Index::read_from(&mut bytes.as_slice()).unwrap();
-    assert_eq!(clouds(&loaded, &none), before, "saved and loaded");
+    assert_eq!(clouds(&loaded, none), before, "saved and loaded");
 
     let progress = BuildProgress::default();
     let refreshed = Index::refresh(
@@ -486,35 +454,28 @@ fn cloud_placeholders_survive_save_refresh_and_merge() {
         1,
         "kept was taken over"
     );
-    assert_eq!(clouds(&refreshed, &none), before, "refreshed");
+    assert_eq!(clouds(&refreshed, none), before, "refreshed");
 
-    // Downloaded since, and another one freed up.
-    let mut overlay = Overlay::default();
-    overlay.record(
-        PathBuf::from(r"C:\kept\a.txt"),
-        Some(Seen::of(&file("a.txt"))),
-    );
-    overlay.record(
-        PathBuf::from(r"C:\kept\b.txt"),
-        Some(Seen::of(&cloud("b.txt"))),
-    );
-    let mut saved = Vec::new();
-    overlay.write_to(&mut saved).unwrap();
-    let overlay = Overlay::read_from(&mut saved.as_slice()).unwrap();
+    let changes: Changes = vec![
+        (
+            PathBuf::from(r"C:\kept\a.txt"),
+            Some(Seen::of(&file("a.txt"))),
+        ),
+        (
+            PathBuf::from(r"C:\kept\b.txt"),
+            Some(Seen::of(&cloud("b.txt"))),
+        ),
+    ];
+    let (refreshed, delta) = with_changes(refreshed, &changes);
     let after = [r"kept\b.txt", r"listed\c.txt"];
-    assert_eq!(clouds(&refreshed, &overlay), after, "with the changes");
+    assert_eq!(clouds(&refreshed, Some(&delta)), after, "with the changes");
     let merged = refreshed
-        .merged(&overlay, &BuildRules::default(), &cancel)
+        .merged(Some(&delta), None, &BuildRules::default(), &cancel)
         .unwrap()
         .index;
-    assert_eq!(clouds(&merged, &none), after, "changes merged");
+    assert_eq!(clouds(&merged, none), after, "changes merged");
 }
 
-/// OneDrive and Dropbox folders are cloud placeholders. Built from the MFT listing, which
-/// fetches nothing from the cloud, the index goes into them and finds what is in them by name,
-/// online-only files included; a walk still doesn't go into them. One the listing has nothing in
-/// (an older service, or a folder the cloud hasn't filled in yet) stays a folder the index has
-/// no contents for, so what needs them walks it as before (#827).
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn listing_goes_into_cloud_placeholder_folders() {
@@ -525,11 +486,11 @@ fn listing_goes_into_cloud_placeholder_folders() {
     let cloud_dir = DIR | REPARSE | RECALL_ON_DATA_ACCESS;
     let online_only = 0x20 | REPARSE | RECALL_ON_DATA_ACCESS;
     let listing = vec![
-        listed(LISTED_ROOT, "OneDrive", cloud_dir, 0), // 0
-        listed(LISTED_ROOT, "Unfilled", DIR | REPARSE | RECALL_ON_OPEN, 0), // 1: nothing inside
-        listed(0, "Reports", cloud_dir, 0),            // 2
-        listed(0, "budget.xlsx", online_only, 4096),   // 3
-        listed(2, "q3-summary.docx", online_only, 2048), // 4
+        listed(LISTED_ROOT, "OneDrive", cloud_dir, 0),
+        listed(LISTED_ROOT, "Unfilled", DIR | REPARSE | RECALL_ON_OPEN, 0),
+        listed(0, "Reports", cloud_dir, 0),
+        listed(0, "budget.xlsx", online_only, 4096),
+        listed(2, "q3-summary.docx", online_only, 2048),
     ];
     let journal = crate::journal::FakeJournal::new(1);
     journal.set_listing(r"C:\", listing);
@@ -574,14 +535,8 @@ fn listing_goes_into_cloud_placeholder_folders() {
         paths(&find(&index, "budget", 5, false)),
         [r"C:\OneDrive\budget.xlsx"]
     );
-    let (items, unindexed) = collect_under(
-        &index,
-        Path::new(r"C:\"),
-        &Overlay::default(),
-        false,
-        &cancel,
-    )
-    .unwrap();
+    let (items, unindexed) =
+        collect_under(&index, Path::new(r"C:\"), None, false, &cancel).unwrap();
     assert_eq!(unindexed, ["Unfilled"]);
     let mut clouds: Vec<String> = items
         .into_iter()
@@ -594,7 +549,6 @@ fn listing_goes_into_cloud_placeholder_folders() {
         [r"OneDrive\Reports\q3-summary.docx", r"OneDrive\budget.xlsx"]
     );
 
-    // A walk lists the folders, not what is in them.
     let walked = Index::build(
         fs.as_ref(),
         &roots,
@@ -611,10 +565,6 @@ fn listing_goes_into_cloud_placeholder_folders() {
     );
 }
 
-/// A single snapshot can show up outside the snapshot folder (a link on the server, which a
-/// share shows as a plain folder, or Windows previous versions), and ZFS and snapper keep
-/// theirs in folders of their own: none of them are entered. Folders that only look a bit like
-/// one still are.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn snapshots_are_skipped_wherever_they_appear() {
@@ -663,8 +613,6 @@ fn snapshots_are_skipped_wherever_they_appear() {
     }
 }
 
-/// A file in a share's previous version (#1125): its path has Windows' `@GMT-` token, without
-/// a zone; a folder named like a Synology snapshot or a look-alike isn't one.
 #[test]
 #[cfg_attr(not(windows), ignore = "UNC paths")]
 fn previous_versions_are_told_by_their_gmt_folder() {
@@ -686,8 +634,6 @@ fn previous_versions_are_told_by_their_gmt_folder() {
     }
 }
 
-/// With a limit, the walk stops entering folders once the index is that big, so a huge share
-/// can't keep growing the index for hours.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn stops_walking_at_the_item_limit() {
@@ -717,7 +663,6 @@ fn stops_walking_at_the_item_limit() {
     };
     assert_eq!(build(None).len(), 1 + 20 + 200);
     let capped = build(Some(50)).len();
-    // One folder's contents may land after the limit is reached, nothing more.
     assert!((50..=50 + 10).contains(&capped), "{capped} items");
 }
 
@@ -732,18 +677,14 @@ fn builds_without_entering_links_or_recycle_bin() {
         "{found:?}"
     );
     assert!(found.contains(&r"C:\Users\me\Pictures\report-cover.png".to_string()));
-    // Neither the recycle bin nor links are entered.
     assert!(!found.iter().any(|p| p.contains("deleted-report")));
     assert!(find(&index, "inside-link", 10, true).is_empty());
-    // But the recycle bin and links are still items themselves.
     assert_eq!(
         paths(&find(&index, "link", 10, true)),
         [r"C:\Users\me\link"]
     );
 }
 
-/// A build grows its columns by half, not double; a rebuild sets aside about what the index
-/// it replaces used and never grows. Only an index kept in memory is shrunk.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn builds_set_aside_little_more_than_they_use() {
@@ -807,8 +748,6 @@ fn skips_watch_events_outside_or_in_system_folders() {
     assert!(!is_indexable(&roots, Path::new(r"D:\a.txt")));
 }
 
-/// #1242: a walk that grows past its memory budget stops there and says so; within it, the same
-/// walk is whole.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_walk_stops_at_its_memory_budget() {
@@ -841,8 +780,6 @@ fn a_walk_stops_at_its_memory_budget() {
     assert!(items < whole / 4, "stopped early: {items}");
 }
 
-/// #1242: a whole-volume listing past the budget stops reading, and the volume isn't walked
-/// instead.
 #[test]
 fn a_listing_stops_at_its_memory_budget_and_isnt_walked_instead() {
     const DIR: u32 = 0x10;
@@ -877,25 +814,17 @@ fn a_listing_stops_at_its_memory_budget_and_isnt_walked_instead() {
     assert!(index.len() < 1 + 200 * 201, "{}", index.len());
 }
 
-/// #1242: a rebuild may use half of what is free, and at most eight times the index it replaces
-/// (2 GB at least).
 #[test]
 fn a_rebuild_budget_follows_free_memory_and_the_index_it_replaces() {
     const GB: usize = 1 << 30;
     let budget = super::super::budget_from;
-    // A first build: half of what is free.
     assert_eq!(budget(20 * GB, 0), 10 * GB);
-    // A rebuild: at most 8 times the index it replaces, 2 GB at least.
     assert_eq!(budget(20 * GB, 400 << 20), 3200 << 20);
     assert_eq!(budget(20 * GB, 1 << 20), 2 * GB);
-    // Never past half of what is free.
     assert_eq!(budget(2 * GB, 400 << 20), GB);
-    // Free memory unknown: no limit.
     assert_eq!(budget(0, 400 << 20), 0);
 }
 
-/// #1329: roots on a hard disk get a lane of their own, one per physical disk (two partitions of
-/// one disk share it), listed by one thread; the rest share the walk's threads.
 #[test]
 fn hard_disks_get_one_lane_and_one_thread_each() {
     use super::super::build::{SHARED_LANE, lane_threads, plan_lanes};
@@ -906,11 +835,9 @@ fn hard_disks_get_one_lane_and_one_thread_each() {
         seeking("disk2"),
         seeking("disk1"),
     ];
-    // A fifth root past the drives given counts as one without a seek penalty.
     let (lanes, disks) = plan_lanes(&drives, 5);
     assert_eq!(lanes, [1, SHARED_LANE, 2, 1, SHARED_LANE]);
     assert_eq!(disks, ["disk1", "disk2"]);
-    // No drives known (tests, network locations): everything shares the threads, as before.
     assert_eq!(plan_lanes(&[], 3), (vec![SHARED_LANE; 3], Vec::new()));
     assert_eq!(lane_threads(SHARED_LANE, 8), 8);
     assert_eq!(lane_threads(SHARED_LANE, 0), 1);
@@ -918,11 +845,8 @@ fn hard_disks_get_one_lane_and_one_thread_each() {
     assert_eq!(lane_threads(2, 1), 1);
 }
 
-/// Records the folders listed under the roots on one disk, in order, and the most of them listed
-/// at once.
 struct OneDisk {
     fs: Arc<FakeFs>,
-    /// The roots on the disk.
     roots: Vec<&'static str>,
     listed: parking_lot::Mutex<Vec<String>>,
     now: std::sync::atomic::AtomicUsize,
@@ -938,7 +862,6 @@ impl Fs for OneDisk {
         let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         self.listed.lock().push(shown);
-        // Long enough for a second listing on the disk to overlap this one if it could.
         std::thread::sleep(Duration::from_millis(3));
         let listed = self.fs.read_dir(path);
         self.now.fetch_sub(1, Ordering::SeqCst);
@@ -958,9 +881,6 @@ impl Fs for OneDisk {
     }
 }
 
-/// #1329: two partitions of one hard disk are walked by one thread, one folder at a time, depth
-/// first and one partition after the other, while an SSD and another hard disk go on beside them;
-/// the index is the same as when every drive shares the threads.
 #[test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_hard_disk_is_walked_one_folder_at_a_time_depth_first() {

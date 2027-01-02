@@ -1,26 +1,17 @@
-//! The rows about how Arke starts and runs: starting with Windows, the tray and staying in the
-//! background (General), where a new window opens and the single window (Tabs and windows), and
-//! opening folders in place of File Explorer, Win+E and the Start menu (Integration). A portable
-//! copy writes nothing outside its folder, so what would is dimmed there (#345).
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
 use std::borrow::Cow;
+use std::path::Path;
 
-#[cfg(not(target_os = "macos"))]
-use gpui::prelude::*;
-use gpui::{AnyElement, Context};
-#[cfg(not(target_os = "macos"))]
-use gpui::{App, div};
-use rust_i18n::t;
+use gpui::{AnyElement, App, ClickEvent, Context, div, prelude::*};
 
-use super::rows::{card, choice, switch};
-#[cfg(not(target_os = "macos"))]
-use super::rows::{needs, sub_row, sub_row_with};
-use super::{Page, SettingsPanel};
+use super::rows::{Ui, card, choice_with, needs, set, sub_row, sub_row_with, switch, text_button};
+use super::{Browse, Page, SettingsEvent, SettingsPanel};
 use crate::assets::Icon;
 use crate::settings::{Settings, StartLocation};
 
-/// The locale keys of the start at login row and the application menu row: each system's own
-/// words ("Windows sign-in" and "Start menu" are not what Linux calls them).
 pub(in crate::workspace) const AUTOSTART_TITLE: &str = if cfg!(windows) {
     "settings.autostart"
 } else {
@@ -32,7 +23,6 @@ pub(in crate::workspace) const START_MENU_TITLE: &str = if cfg!(windows) {
     "settings.start_menu_linux"
 };
 
-/// `row`, dimmed in a portable copy.
 #[cfg(not(target_os = "macos"))]
 fn unless_portable(row: AnyElement) -> AnyElement {
     needs(!crate::paths::is_portable(), row)
@@ -55,7 +45,6 @@ pub(super) fn tray_icon(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElem
     card(
         Icon::Tray,
         t!("settings.tray"),
-        // A desktop with no place for the icon says so, instead of a switch that shows nothing.
         (p.s.tray_icon && !crate::platform::tray::available()).then(|| t!("settings.tray_missing")),
         switch("tray-icon", p.s.tray_icon, |st| {
             st.tray_icon = !st.tray_icon;
@@ -65,37 +54,29 @@ pub(super) fn tray_icon(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElem
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn keep_running(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
-    // Run as administrator or another account alone, this copy never stays in the background
-    // (#1118): said, so the switch doesn't seem to do nothing.
     let alone = cx.has_global::<crate::explorer::AdminAlone>();
     card(
         Icon::Power,
         t!("settings.keep_running"),
-        // Said before it happens, while it would (#34).
         Some(if alone {
             t!("settings.keep_running_alone")
-        } else if p.s.open_folders_in_arke {
+        } else if p.s.folders_open_in_arke() {
             t!("settings.keep_running_takeover")
         } else {
             t!("settings.keep_running_desc")
         }),
         switch("keep-running", p.s.keep_running, |st| {
             st.keep_running = !st.keep_running;
-            // Taking over Explorer only works while Arke stays in the background.
-            if !st.keep_running {
-                st.open_folders_in_arke = false;
-            }
         }),
     )
 }
 
-/// Where a new window opens. Home is left out while it is off (`home`): the user folder opens
-/// instead ([`start_shown`]).
 pub(super) fn start_options(home: bool) -> Vec<(StartLocation, Cow<'static, str>)> {
     let mut options = vec![
         (StartLocation::Home, t!("settings.start_home")),
         (StartLocation::LastFolder, t!("settings.start_last")),
         (StartLocation::LastSession, t!("settings.start_session")),
+        (StartLocation::Folder, t!("settings.chosen_folder")),
     ];
     if home {
         options.insert(0, (StartLocation::HomePage, t!("home.title")));
@@ -103,7 +84,6 @@ pub(super) fn start_options(home: bool) -> Vec<(StartLocation, Cow<'static, str>
     options
 }
 
-/// The one of [`start_options`] in use. What was chosen stays stored, for when Home is back on.
 pub(super) fn start_shown(s: &Settings) -> StartLocation {
     match s.start_location {
         StartLocation::HomePage if !s.home_on() => StartLocation::Home,
@@ -116,13 +96,65 @@ pub(super) fn start_location(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> An
         Icon::WindowStart,
         t!("settings.start"),
         None,
-        choice(
+        choice_with(
             "start",
             &start_options(p.s.home_on()),
             start_shown(p.s),
-            |st, v| st.start_location = v,
+            unless_folder(
+                (StartLocation::Folder, p.s.start_folder.is_some()),
+                Browse::StartFolder,
+                |st, v| st.start_location = v,
+                p.ui,
+            ),
+            None,
             p.ui,
         ),
+    )
+}
+
+pub(super) fn unless_folder<T: Copy + PartialEq + 'static>(
+    (folder, known): (T, bool),
+    ask: Browse,
+    apply: impl Fn(&mut Settings, T) + Clone + 'static,
+    ui: &Ui,
+) -> impl Fn(T, &mut App) + Clone + 'static {
+    let view = ui.view.clone();
+    move |value, cx| {
+        if value == folder && !known {
+            let view = view.clone();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |_, cx| cx.emit(SettingsEvent::Browse(ask)));
+            });
+            return;
+        }
+        let apply = apply.clone();
+        set(cx, move |st| apply(st, value));
+    }
+}
+
+pub(super) fn folder_row(
+    id: &'static str,
+    folder: Option<&Path>,
+    ask: Browse,
+    cx: &Context<SettingsPanel>,
+) -> AnyElement {
+    sub_row_with(
+        t!("settings.folder_to_open"),
+        folder.map(|f| Cow::Owned(arke_core::path::shown_text(f))),
+        text_button(
+            id,
+            t!("settings.browse"),
+            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Browse(ask))),
+        ),
+    )
+}
+
+pub(super) fn start_folder(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    folder_row(
+        "start-folder",
+        p.s.start_folder.as_deref(),
+        Browse::StartFolder,
+        cx,
     )
 }
 
@@ -137,32 +169,28 @@ pub(super) fn single_window(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> Any
     )
 }
 
-/// "Open folders in Arke". While it is on but programs running as administrator still open File
-/// Explorer (the approval to register Arke for them was declined, or the setting was on before
-/// Arke asked), a line under it says so, with "Fix" to ask again (#451, #629).
 #[cfg(not(target_os = "macos"))]
 pub(super) fn takeover(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
-    let on = p.s.open_folders_in_arke;
+    let portable = crate::paths::is_portable();
+    let active = p.s.folders_open_in_arke() && !portable;
     let row = card(
         Icon::Folder,
         t!("settings.takeover"),
-        Some(t!("settings.takeover_desc")),
-        switch("takeover", on, |st| {
-            st.open_folders_in_arke = !st.open_folders_in_arke;
-            if st.open_folders_in_arke {
-                st.keep_running = true;
-            }
+        Some(if p.s.keep_running {
+            t!("settings.takeover_desc")
+        } else {
+            t!("settings.also_keeps_running")
+        }),
+        switch("takeover", active, |st| {
+            st.open_folders(!st.folders_open_in_arke());
         }),
     );
     unless_portable(icon_line(
-        admin_line(row, on, cx),
-        on && p.panel.direct_launch,
+        admin_line(row, active, cx),
+        active && p.panel.direct_launch,
     ))
 }
 
-/// `row` with the line about the taskbar's File Explorer icon under it, where Windows sends that
-/// icon straight to File Explorer so the setting can't take it over (#1281). Text only: Windows
-/// lets a program pin itself to the taskbar only by the user's own hand.
 #[cfg(not(target_os = "macos"))]
 fn icon_line(row: AnyElement, shown: bool) -> AnyElement {
     if !shown {
@@ -183,7 +211,6 @@ fn icon_line(row: AnyElement, shown: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// `row` with the line about programs running as administrator under it, while it applies.
 #[cfg(not(target_os = "macos"))]
 fn admin_line(row: AnyElement, on: bool, cx: &App) -> AnyElement {
     let status = crate::platform::takeover::admin_programs_status(cx);
@@ -208,30 +235,29 @@ fn admin_line(row: AnyElement, on: bool, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Win+E too: a line of "Open folders in Arke", which it turns on.
 #[cfg(not(target_os = "macos"))]
 pub(super) fn win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     unless_portable(sub_row_with(
         t!("settings.win_e"),
-        Some(t!("settings.win_e_desc")),
-        // Off while Arke doesn't open folders, whatever was chosen before: it does nothing then
-        // (#34). The choice is kept for when folders open in Arke again.
+        Some(if p.s.keep_running {
+            t!("settings.win_e_desc")
+        } else {
+            t!("settings.also_keeps_running")
+        }),
         switch(
             "win-e",
-            p.s.win_e_opens_arke && p.s.open_folders_in_arke,
+            p.s.win_e_opens_arke_now() && !crate::paths::is_portable(),
             |st| {
-                st.win_e_opens_arke = !(st.win_e_opens_arke && st.open_folders_in_arke);
-                // Only means something while Arke opens folders.
-                if st.win_e_opens_arke {
-                    st.open_folders_in_arke = true;
-                    st.keep_running = true;
+                let on = !st.win_e_opens_arke_now();
+                st.win_e_opens_arke = on;
+                if on {
+                    st.open_folders(true);
                 }
             },
         ),
     ))
 }
 
-/// The Start menu shortcut; not shown for an installed copy, whose installer made one.
 #[cfg(not(target_os = "macos"))]
 pub(super) fn start_menu(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     unless_portable(card(
@@ -246,6 +272,72 @@ pub(super) fn start_menu(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEle
 }
 
 #[cfg(marke_intents)]
+pub(super) fn mac_service(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::macos::intents::ServiceMode;
+    use crate::theme;
+    let mode = ServiceMode::current(cx);
+    let running = mode.resident();
+    let stopped = mode == ServiceMode::Stopped;
+    let (label, desc) = if stopped {
+        (
+            "Stopped",
+            "Global shortcuts and clipboard capture are paused. Your settings are saved.",
+        )
+    } else if running {
+        (
+            "Running",
+            "Enabled shortcuts stay available after the last window closes.",
+        )
+    } else {
+        (
+            "Window only",
+            "Start the service to keep shortcuts available after closing all windows.",
+        )
+    };
+    let warning = mode.warning(p.s);
+    let desc = warning.unwrap_or(desc);
+    let mut controls = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(theme::s_8());
+    if running {
+        controls = controls.child(text_button("mac-service-restart", "Restart", |_, _, cx| {
+            ServiceMode::restart(cx)
+        }));
+    } else {
+        controls = controls.child(text_button("mac-service-start", "Start", |_, _, cx| {
+            ServiceMode::Running.apply(cx)
+        }));
+    }
+    if !stopped {
+        controls = controls.child(text_button("mac-service-stop", "Stop", |_, _, cx| {
+            ServiceMode::Stopped.apply(cx)
+        }));
+    }
+    let color = if warning.is_some() {
+        gpui::rgb(0xe7a038)
+    } else if running {
+        gpui::rgb(0x35b879)
+    } else {
+        theme::text_muted()
+    };
+    let indicator = div()
+        .flex()
+        .items_center()
+        .gap(theme::s_8())
+        .child(div().size(theme::s_8()).rounded_full().bg(color))
+        .child(super::rows::readable(label));
+    card(
+        Icon::Bolt,
+        t!("settings.mac_service_status"),
+        Some(Cow::Borrowed(desc)),
+        super::rows::two_controls(indicator, theme::s_16(), controls),
+    )
+}
+
+#[cfg(marke_intents)]
 pub(super) fn mac_login(_p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     use crate::platform::macos::intents;
     use gpui::prelude::*;
@@ -253,17 +345,18 @@ pub(super) fn mac_login(_p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEle
     let description = match status {
         2 => "Approval needed in System Settings → General → Login Items. Click to review.",
         -1 => "Login item unavailable. Use the signed Marke app in your user account.",
-        1 => "Starts at login and keeps enabled shortcuts available after the last window closes.",
-        _ => "Install the background service at login. When off, closing the last window quits Marke.",
+        _ => "Start automatically when you sign in to macOS. Stop only affects this session.",
     };
-    card(
-        Icon::Bolt,
+    sub_row_with(
         t!("settings.mac_login"),
         Some(Cow::Borrowed(description)),
         crate::components::Switch::new("mac-login", status == 1)
             .key_stop()
-            .on_toggle(|enabled, window, _| {
+            .on_toggle(|enabled, window, cx| {
                 intents::set_login(enabled);
+                if intents::login_status() == i32::from(enabled) {
+                    intents::ServiceMode::Automatic.apply(cx);
+                }
                 window.refresh();
             })
             .into_any_element(),
@@ -277,7 +370,9 @@ pub(super) fn mac_viewer(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyEle
     card(
         Icon::Search,
         t!("settings.mac_viewer"),
-        Some(Cow::Borrowed("Show browser downloads and other apps’ revealed files in Marke. Restart those apps if needed. Turn off to restore the previous file viewer.")),
+        Some(Cow::Borrowed(
+            "Show browser downloads and other apps’ revealed files in Marke. Restart those apps if needed. Turn off to restore the previous file viewer.",
+        )),
         crate::components::Switch::new("mac-file-viewer", intents::is_viewer())
             .key_stop()
             .on_toggle(|enabled, window, _| {

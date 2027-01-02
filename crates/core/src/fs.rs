@@ -1,9 +1,6 @@
-//! File system abstraction. All directory I/O goes through `Fs`, so tests can swap in
-//! `FakeFs` with delays or permanent hangs.
-//!
-//! Also a UI thread guard: the UI thread calls [`mark_ui_thread`] at startup, after which
-//! any `Fs` call on that thread panics (always in `FakeFs`, in debug builds for `RealFs`).
-//! That turns "the UI thread never waits on I/O" into something tests can catch.
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
 
 use rust_i18n::t;
 use std::cell::Cell;
@@ -16,48 +13,102 @@ use std::time::SystemTime;
 use crate::archive_fs::FolderFacts;
 use crate::entry::{Entry, EntryKind};
 
-/// Directory listing stream; each item is one entry or a per-entry error.
 pub type DirIter = Box<dyn Iterator<Item = io::Result<Entry>> + Send>;
 
-/// File with random access (archive previews read only the central directory).
 pub trait ReadSeek: io::Read + io::Seek + Send {}
 impl<T: io::Read + io::Seek + Send> ReadSeek for T {}
 
-/// Largest file the default [`Fs::open`] reads fully into memory.
 const OPEN_IN_MEMORY_MAX: u64 = 64 * 1024 * 1024;
-/// Watch event handler; called on the watcher's background thread.
+
+pub fn read_rest(
+    fs: &dyn Fs,
+    path: &Path,
+    head: Vec<u8>,
+    max_len: u64,
+    keep: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    let mut file = fs.open(path)?;
+    read_rest_of(&mut *file, head, max_len, keep)
+}
+
+fn read_rest_of(
+    file: &mut dyn ReadSeek,
+    head: Vec<u8>,
+    max_len: u64,
+    keep: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    use io::SeekFrom;
+    let len = file.seek(SeekFrom::End(0))?;
+    if len > max_len {
+        return Err(io::Error::other(t!("io.too_large").into_owned()));
+    }
+    let len = usize::try_from(len)
+        .map_err(|_too_big| io::Error::other(t!("io.too_large").into_owned()))?;
+    let mut bytes = head;
+    file.seek(SeekFrom::Start(bytes.len() as u64))?;
+    bytes.reserve_exact(len.saturating_sub(bytes.len()));
+    while bytes.len() < len {
+        if !keep() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "no longer wanted",
+            ));
+        }
+        let start = bytes.len();
+        let piece = start.max(1).min(len - start);
+        bytes.resize(start + piece, 0);
+        let got = read_full(file, &mut bytes[start..])?;
+        bytes.truncate(start + got);
+        if got < piece {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+fn read_full(file: &mut dyn ReadSeek, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 pub type WatchCallback = Box<dyn Fn(WatchEvent) + Send + Sync>;
 
-/// Change notification from [`Fs::watch`] / [`Fs::watch_tree`].
 #[derive(Debug, Clone)]
 pub enum WatchEvent {
-    /// These paths may have changed (created, deleted, modified, renamed).
     Changed(Vec<PathBuf>),
-    /// A macOS creation or rename can bring an entire tree with no descendant events.
     #[cfg(target_os = "macos")]
     Arrived(Vec<PathBuf>),
-    /// Events were lost (buffer overflow etc.); relist the directory.
     Rescan,
-    /// A tree watch covers only part of the tree from now on: the system's limit on watched
-    /// folders, or Arke's share of it, ran out (Linux's inotify, `tree_watch.rs`). Changes in the
-    /// folders left out aren't reported; those that are still are.
     Partial,
 }
 
-/// What a change notification said about one item (see [`Fs::watch_changes`]).
+impl WatchEvent {
+    pub fn paths(&self) -> Option<&[PathBuf]> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Arrived(paths) => Some(paths),
+            Self::Changed(paths) => Some(paths),
+            Self::Partial | Self::Rescan => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Change {
-    /// Something about this path changed: stat it to see what it is now.
     Unknown(PathBuf),
-    /// This path is gone (deleted, or renamed to another name).
     Removed(PathBuf),
-    /// This path exists, and the notification described it: the entry [`Fs::stat`] would give,
-    /// under the name the notification used.
     Present(PathBuf, Entry),
 }
 
 impl Change {
-    /// The path this change is about.
     pub fn path(&self) -> &Path {
         match self {
             Self::Unknown(path) | Self::Removed(path) | Self::Present(path, _) => path,
@@ -65,12 +116,9 @@ impl Change {
     }
 }
 
-/// Change notification from [`Fs::watch_changes`].
 #[derive(Debug, Clone)]
 pub enum ChangeEvent {
-    /// These items changed; later changes of one path supersede earlier ones.
     Changed(Vec<Change>),
-    /// Events were lost (buffer overflow etc.); relist the directory.
     Rescan,
 }
 
@@ -85,50 +133,31 @@ impl From<WatchEvent> for ChangeEvent {
                 Self::Changed(paths.into_iter().map(Change::Unknown).collect())
             }
             WatchEvent::Rescan => Self::Rescan,
-            // Only tree watches say it, and they report nothing less for the folders they keep.
             WatchEvent::Partial => Self::Changed(Vec::new()),
         }
     }
 }
 
-/// Handler of [`Fs::watch_changes`]; called on the watcher's background thread, which it must
-/// not block (and from which it must not start or close watches).
 pub type ChangeCallback = Box<dyn Fn(ChangeEvent) + Send + Sync>;
 
-/// One entry seen by a folder size walk ([`Fs::scan_sizes`]).
 #[derive(Debug)]
 pub enum SizeItem {
-    /// A file and its size.
     File(u64),
-    /// A subfolder, to walk next, with its modified time as listed here.
     Dir {
-        /// Folder name.
         name: OsString,
-        /// Last modified, as [`Entry::modified`] has it.
         modified: Option<SystemTime>,
     },
-    /// A link or junction: not followed, so nothing is counted twice and there are no cycles.
     Link,
-    /// An entry that could not be read; the total is an undercount.
     Unreadable,
-    /// Nothing to count (`.` and `..`).
     Skip,
 }
 
-/// Says whether a listing isn't wanted any more ([`Fs::read_dir_until`]).
 pub type Stale = Box<dyn Fn() -> bool + Send + Sync>;
 
-/// Says whether what a listing was read from is in another state by now ([`Listed::outdated`]).
-/// Reads the disk.
 pub type Outdated = Box<dyn Fn() -> bool + Send>;
 
-/// The listing of a folder the user opened ([`Fs::read_dir_until`]).
 pub struct Listed {
-    /// Its items.
     pub entries: DirIter,
-    /// For a folder that is listed from one state of a file, as those in archives are: asked once
-    /// the folder's watch is open, since that opens after the file was looked at and hears nothing
-    /// of a change in between.
     pub outdated: Option<Outdated>,
 }
 
@@ -141,75 +170,46 @@ impl From<DirIter> for Listed {
     }
 }
 
-/// File system operations used by the directory service, search and previews.
 pub trait Fs: Send + Sync + 'static {
-    /// Starts listing. The iterator is consumed on a background thread.
     fn read_dir(&self, path: &Path) -> io::Result<DirIter>;
-    /// [`Fs::read_dir`] for a folder the user opened: where waiting for an item can take long
-    /// (a compressed archive is read through for it), the wait ends once `stale` says so.
     fn read_dir_until(&self, path: &Path, stale: Stale) -> io::Result<Listed> {
         drop(stale);
         self.read_dir(path).map(Listed::from)
     }
-    /// Stats a single entry without following symlinks.
     fn stat(&self, path: &Path) -> io::Result<Entry>;
-    /// The name `path`'s item has in its folder, when it differs from the last part of `path`: a
-    /// change notification can name an item in another case than it now has (renamed to only
-    /// change the case) or by its short 8.3 name, and the item is found either way (#310).
-    /// `None` when it is the same, or unknown.
     fn listed_name(&self, path: &Path) -> Option<String> {
         let _ = path;
         None
     }
-    /// Whether names in `folder` match whatever their letter case, so that `a.txt` and `A.TXT`
-    /// are one item there and a copy of one meets the other. The default is the system's rule:
-    /// yes on Windows, no elsewhere. Asks the file system on Linux, where a FAT or exFAT disk, a
-    /// Windows share or a casefolded folder matches names that way.
     fn folds_case(&self, folder: &Path) -> bool {
         let _ = folder;
         cfg!(windows)
     }
-    /// Watches a directory (non-recursive). Dropping the returned value stops watching.
     fn watch(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>>;
-    /// Like [`Fs::watch`], but a change may say what the item is now ([`Change::Present`]) or
-    /// that it is gone ([`Change::Removed`]), so the owner needn't stat it. The default reports
-    /// every change as [`Change::Unknown`].
     fn watch_changes(&self, path: &Path, on_change: ChangeCallback) -> io::Result<Box<dyn Send>> {
         self.watch(
             path,
             Box::new(move |event| on_change(ChangeEvent::from(event))),
         )
     }
-    /// Reads a whole file (for thumbnails). Errors without reading if larger than `max_len`.
     fn read(&self, path: &Path, max_len: u64) -> io::Result<Vec<u8>>;
-    /// Reads up to `len` bytes from the start of a file (for text previews).
     fn read_head(&self, path: &Path, len: u64) -> io::Result<Vec<u8>>;
-    /// Opens for random access. The default reads the whole file into memory (up to 64 MB);
-    /// the real file system opens the file directly.
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
         let bytes = self.read(path, OPEN_IN_MEMORY_MAX)?;
         Ok(Box::new(io::Cursor::new(bytes)))
     }
-    /// Opens for one read from start to end (checksums, content search). The real file system on
-    /// Windows returns the file unbuffered (callers read in large blocks) and hints
-    /// the cache manager to read ahead; everything else is [`Fs::open`].
     fn open_sequential(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
         self.open(path)
     }
-    /// Where the symlink or junction at `path` points, as an absolute path (see
-    /// [`crate::link::link_target`]). Never follows the link any further.
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("read_link({})", path.display()),
         ))
     }
-    /// Lists `dir` for a folder size walk: calls `each` once per entry. Same entries as
-    /// [`Fs::read_dir`]; the real file system skips building an [`Entry`] for each file.
     fn scan_sizes(&self, dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Result<()> {
         scan_sizes_by_listing(self, dir, each)
     }
-    /// Folder display totals may use allocated space. Copy jobs still use logical lengths.
     fn scan_display_sizes(
         &self,
         dir: &Path,
@@ -218,23 +218,29 @@ pub trait Fs: Send + Sync + 'static {
     ) -> io::Result<()> {
         self.scan_sizes(dir, each)
     }
-    /// What the archive says of the folder `folder` in it and of its items
-    /// ([`crate::archive_fs::ArchiveFs::facts`]). Only places in archives have any.
     fn archive_facts(&self, folder: &Path) -> io::Result<FolderFacts> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("archive_facts({})", folder.display()),
         ))
     }
-    /// Watches a whole tree (recursive, used by the global search index). The default only
-    /// watches one level, like [`Fs::watch`].
     fn watch_tree(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>> {
         self.watch(path, on_event)
     }
+    fn held_up(&self, path: &Path) -> Option<HeldUp> {
+        let _ = path;
+        None
+    }
+    fn give_up(&self, path: &Path) {
+        let _ = path;
+    }
 }
 
-/// [`Fs::scan_sizes`] over [`Fs::read_dir`]: what the trait does unless the file system has a
-/// walk of its own. For a wrapper that sends only some paths to a file system with one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldUp {
+    DeviceRereading,
+}
+
 pub fn scan_sizes_by_listing<F: Fs + ?Sized>(
     fs: &F,
     dir: &Path,
@@ -260,18 +266,14 @@ thread_local! {
     static IS_UI_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks the current thread as the UI thread.
 pub fn mark_ui_thread() {
     IS_UI_THREAD.with(|c| c.set(true));
 }
 
-/// Whether the current thread was marked with [`mark_ui_thread`].
 pub fn is_ui_thread() -> bool {
     IS_UI_THREAD.with(Cell::get)
 }
 
-/// Whether `path` is on a file server (`\\server\share\…` or a mapped drive), where every listing
-/// waits on the server: walks there list several folders at once. No network access.
 pub fn is_network_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -284,24 +286,21 @@ pub fn is_network_path(path: &Path) -> bool {
     }
 }
 
-/// Whether folders are listed the way they were before 0.14 (`ARKE_OLD_LISTING=1`): with
-/// `FindFirstFileExW` instead of by their handle, and not before their window is there. For a
-/// PC where the new way goes wrong, until that is fixed. Windows only; read once.
+#[cfg(windows)]
+pub fn set_windows_share_check(check: fn(&Path) -> bool) {
+    crate::winfs::share::set_check(check);
+}
+
 pub fn old_listing() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(windows)
         && *ASKED.get_or_init(|| asks_for_old_listing(std::env::var_os("ARKE_OLD_LISTING")))
 }
 
-/// Whether the variable's `value` turns it on: anything but nothing and `0`.
 fn asks_for_old_listing(value: Option<OsString>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Replaces `path` with `bytes` so that it is always either the old file or the whole new one:
-/// written to `tmp`, flushed to the disk, then renamed over `path`. Without the flush a power cut
-/// right after the rename can leave `path` full of zeros (the rename reaches the disk before the
-/// data does), which for settings.json meant losing every setting. Background threads only.
 pub fn replace_file(path: &Path, tmp: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     use std::io::Write as _;
     let mut file = std::fs::File::create(tmp)?;
@@ -311,7 +310,22 @@ pub fn replace_file(path: &Path, tmp: &Path, bytes: impl AsRef<[u8]>) -> io::Res
     std::fs::rename(tmp, path)
 }
 
-/// Panics (debug builds) on file system calls from the UI thread.
+pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)?.set_modified(time)
+}
+
 #[track_caller]
 pub(crate) fn debug_assert_not_ui_thread(op: &str, path: &Path) {
     debug_assert!(
@@ -321,20 +335,15 @@ pub(crate) fn debug_assert_not_ui_thread(op: &str, path: &Path) {
     );
 }
 
-/// Whether the file system `folder` is on matches names whatever their case ([`Fs::folds_case`]):
-/// FAT, exFAT and Windows shares do, as does a folder casefolded on ext4 or F2FS. NTFS mounted by
-/// ntfs3 or ntfs-3g tells case apart, as Linux asks of it. A folder that can't be asked doesn't.
 #[cfg(target_os = "linux")]
 fn folds_case(folder: &Path) -> bool {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
-    /// `statfs` magic numbers (`linux/magic.h`, `fs/smb/client/cifsglob.h`).
     const MSDOS: u32 = 0x4d44;
     const EXFAT: u32 = 0x2011_bab0;
     const CIFS: u32 = 0xff53_4d42;
     const SMB2: u32 = 0xfe53_4d42;
     const SMB: u32 = 0x517b;
-    /// `FS_CASEFOLD_FL` (`linux/fs.h`): the folder's names match whatever their case.
     const CASEFOLD: libc::c_int = 0x4000_0000;
     let Ok(c_path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
         return false;
@@ -347,7 +356,6 @@ fn folds_case(folder: &Path) -> bool {
     }
     // SAFETY: `statfs` returned 0, so it wrote the whole struct.
     let stat = unsafe { stat.assume_init() };
-    // The type is 32 bits whatever the width of `f_type` (signed on some targets).
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -367,20 +375,16 @@ fn folds_case(folder: &Path) -> bool {
     asked == 0 && flags & CASEFOLD != 0
 }
 
-/// Real file system: std::fs + notify.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealFs;
 
 impl Fs for RealFs {
     fn read_dir(&self, path: &Path) -> io::Result<DirIter> {
         debug_assert_not_ui_thread("read_dir", path);
-        // Large fetches: far fewer round trips to a file server (see `winfs::read_dir`).
         #[cfg(windows)]
         if let Some(listed) = crate::winfs::read_dir(path) {
             return listed;
         }
-        // On Windows std::fs::read_dir uses FindFirstFileExW and DirEntry::metadata() reuses
-        // the find data, so there is no extra syscall.
         let rd = std::fs::read_dir(path)?;
         #[cfg(unix)]
         let rd = inode_ordered(rd);
@@ -406,7 +410,6 @@ impl Fs for RealFs {
 
     #[cfg(target_os = "macos")]
     fn listed_name(&self, path: &Path) -> Option<String> {
-        // Both spellings of a case-only rename can still stat on default APFS.
         if path.is_symlink() {
             return None;
         }
@@ -455,9 +458,6 @@ impl Fs for RealFs {
         use std::io::Read as _;
         debug_assert_not_ui_thread("read_head", path);
         let file = std::fs::File::open(path)?;
-        // Only what is asked for: a disk set to read far ahead (8 MiB on many NAS disks) would
-        // otherwise read ten times the 128 KiB a photo's preview takes, for each photo shown. A
-        // read of the whole file opens it again, with the kernel's usual readahead.
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd as _;
@@ -480,7 +480,6 @@ impl Fs for RealFs {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
-            /// `FILE_FLAG_SEQUENTIAL_SCAN`.
             const SEQUENTIAL_SCAN: u32 = 0x0800_0000;
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -521,8 +520,6 @@ impl Fs for RealFs {
         watch_with(path, notify::RecursiveMode::Recursive, on_event)
     }
 
-    /// Asks for the extended change records (`ReadDirectoryChangesExW`) where the file system has
-    /// them, so changed items needn't be stat'ed (see `winfs`).
     #[cfg(windows)]
     fn watch_changes(&self, path: &Path, on_change: ChangeCallback) -> io::Result<Box<dyn Send>> {
         debug_assert_not_ui_thread("watch_changes", path);
@@ -542,15 +539,9 @@ impl Fs for RealFs {
     }
 }
 
-/// Folders with more entries than this are stat'ed in inode order ([`inode_ordered`]).
 #[cfg(unix)]
 const INODE_ORDER_FROM: usize = 2000;
 
-/// The entries of a big folder (over [`INODE_ORDER_FROM`]) put in inode order before they are
-/// stat'ed, as GNU's `fts` does: the inodes are then read from the disk in the order they lie on
-/// it, which on a spinning disk makes listing a big cold folder nearly twice as quick. A small
-/// folder streams as listed. Listing order means nothing anyway (ext4 lists by hash): everything
-/// shown is sorted afterwards.
 #[cfg(unix)]
 fn inode_ordered(
     mut rd: std::fs::ReadDir,
@@ -560,14 +551,11 @@ fn inode_ordered(
         rd.by_ref().take(INODE_ORDER_FROM + 1).collect();
     if first.len() > INODE_ORDER_FROM {
         first.extend(rd.by_ref());
-        // Errors carry no inode: they go first, in the order met.
         first.sort_by_key(|item| item.as_ref().map_or(0, DirEntryExt::ino));
     }
     first.into_iter().chain(rd)
 }
 
-/// Watches through the volume registry ([`crate::watches`]), so the watcher can be closed when
-/// its drive is ejected or locked and reopened if that is cancelled.
 fn watch_with(
     path: &Path,
     mode: notify::RecursiveMode,
@@ -602,11 +590,9 @@ fn forward(on_event: &WatchCallback, res: notify::Result<notify::Event>) {
     }
 }
 
-/// `ReadDirectoryChangesW` watcher that can report when its directory handle is closed.
 #[cfg(windows)]
 struct DirWatch {
     watcher: Option<notify::ReadDirectoryChangesWatcher>,
-    /// The watcher's thread reports here once the handle is closed.
     closed: std::sync::mpsc::Receiver<notify::windows::MetaEvent>,
 }
 
@@ -632,9 +618,6 @@ impl crate::watches::Armed for crate::winfs::DirWatcher {
     }
 }
 
-/// Single folders use Arke's own watcher ([`crate::winfs::DirWatcher`]: no polling, one thread
-/// for all of them, and a full change buffer asks for a relist). Whole trees for the search index
-/// stay on notify.
 #[cfg(windows)]
 fn arm_watcher(
     path: &Path,
@@ -658,7 +641,6 @@ fn arm_watcher(
     ));
     let mut watcher = notify::ReadDirectoryChangesWatcher::create(handler, closed_tx)
         .map_err(io::Error::other)?;
-    // Can block on network paths, but this only runs on background threads.
     watcher.watch(path, mode).map_err(io::Error::other)?;
     Ok(Box::new(DirWatch {
         watcher: Some(watcher),
@@ -666,7 +648,10 @@ fn arm_watcher(
     }))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_family = "wasm")]
+use crate::told::arm_watcher;
+
+#[cfg(not(any(windows, target_family = "wasm")))]
 struct DirWatch(
     #[expect(
         dead_code,
@@ -675,29 +660,44 @@ struct DirWatch(
     notify::RecommendedWatcher,
 );
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_family = "wasm")))]
 impl crate::watches::Armed for DirWatch {
     fn close(self: Box<Self>) {}
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_family = "wasm")))]
 fn arm_watcher(
     path: &Path,
     mode: notify::RecursiveMode,
     on_event: Arc<WatchCallback>,
 ) -> io::Result<Box<dyn crate::watches::Armed>> {
     use notify::Watcher;
-    // Whole trees (the search index) keep to the index's folders and to a share of inotify's
-    // watches (see tree_watch.rs).
     #[cfg(target_os = "linux")]
     if mode == notify::RecursiveMode::Recursive {
         return crate::tree_watch::arm(path, on_event);
     }
+    #[cfg(target_os = "macos")]
+    let (canonical, original) = (path.canonicalize()?, path.to_owned());
+    #[cfg(target_os = "macos")]
+    let path = canonical.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        #[cfg(target_os = "macos")]
+        let res = res.map(|mut event| {
+            if canonical != original {
+                for changed in &mut event.paths {
+                    if let Ok(relative) = changed.strip_prefix(&canonical) {
+                        *changed = original.join(relative);
+                    }
+                }
+            }
+            event
+        });
         forward(&on_event, res);
     })
     .map_err(io::Error::other)?;
-    watcher.watch(path, mode).map_err(io::Error::other)?;
+    watcher
+        .watch(path.as_ref(), mode)
+        .map_err(io::Error::other)?;
     Ok(Box::new(DirWatch(watcher)))
 }
 
@@ -709,24 +709,15 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    /// Hundreds of new items at once (an extracted archive) while the consumer is busy overflow
-    /// the change buffer. That must ask for a relist, and watching must go on afterwards.
-    /// Folders rather than files: they make the same change records, and an antivirus doesn't
-    /// scan them. Long names make each record big (about 290 bytes), so the two 64 KB buffers a
-    /// busy watch has (the pending read's and the kernel's) fill after about 450 items: 1,200
-    /// overflow them for sure while creating far fewer folders than short names would need, which
-    /// keeps the test quick when the whole suite runs at once. Every wait is for a condition.
     #[test]
     fn overflowing_watch_asks_for_a_rescan_and_keeps_watching() {
         const FILES: usize = 1200;
-        /// Generous: under a loaded suite creating the folders alone can take many seconds.
         const WAIT: Duration = Duration::from_secs(60);
         let tmp_dir = tempfile::tempdir().unwrap();
         let dir = tmp_dir.path().to_path_buf();
         let seen: Arc<Mutex<HashSet<String>>> = Arc::default();
         let rescans = Arc::new(AtomicUsize::new(0));
         let (seen2, rescans2) = (Arc::clone(&seen), Arc::clone(&rescans));
-        // The consumer is busy (as the UI or an antivirus scan can be) until everything exists.
         let created = Arc::new(AtomicBool::new(false));
         let busy = Arc::clone(&created);
         let watch = RealFs
@@ -757,7 +748,6 @@ mod tests {
             std::fs::create_dir(dir.join(format!("extracted-{i:05}-{padding}"))).unwrap();
         }
         created.store(true, Ordering::Relaxed);
-        // Either a relist was asked for, or every change came through; anything else is lost.
         let got = || {
             seen.lock()
                 .iter()
@@ -774,7 +764,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        // Still watching.
         std::fs::write(dir.join("after.txt"), b"y").unwrap();
         let deadline = Instant::now() + WAIT;
         while !seen.lock().contains("after.txt") {
@@ -787,10 +776,6 @@ mod tests {
         drop(watch);
     }
 
-    /// #1131: a watch inside a folder keeps Windows from moving the folder ("in use"), even
-    /// though its handle shares delete. Held for the move ([`crate::watches::hold`]), the folder
-    /// moves, and the watch left behind stays closed. A held folder that stays where it is is
-    /// watched again once the hold ends, and its owner is told to relist what it missed.
     #[test]
     fn a_held_folder_moves_and_one_that_stays_is_watched_again() {
         const WAIT: Duration = Duration::from_secs(10);
@@ -853,7 +838,6 @@ mod inode_order_tests {
     use super::*;
     use std::os::unix::fs::DirEntryExt;
 
-    /// A big folder comes in inode order, every entry once; a small one as listed, all of it.
     #[test]
     fn a_big_folder_is_listed_in_inode_order() {
         let tmp = tempfile::tempdir().unwrap();
@@ -889,8 +873,6 @@ mod inode_order_tests {
 mod folds_case_tests {
     use super::*;
 
-    /// The usual Linux file systems tell case apart; a folder that can't be asked counts as
-    /// one that does, never as one where a copy may land on another item.
     #[test]
     fn linux_file_systems_tell_case_apart() {
         let tmp = tempfile::tempdir().unwrap();
@@ -899,8 +881,6 @@ mod folds_case_tests {
         assert!(!RealFs.folds_case(Path::new("/proc")));
     }
 
-    /// A FAT disk matches names whatever their case. The EFI system partition is one, where a
-    /// machine has it mounted.
     #[test]
     fn a_fat_disk_folds_case() {
         let efi = Path::new("/boot/efi");
@@ -913,6 +893,86 @@ mod folds_case_tests {
         if on_fat {
             assert!(RealFs.folds_case(efi));
         }
+    }
+}
+
+#[cfg(test)]
+mod read_rest_tests {
+    use super::read_rest_of;
+    use std::cell::Cell;
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+    struct Counted {
+        inner: Cursor<Vec<u8>>,
+        read: usize,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn file(len: usize) -> (Vec<u8>, Counted) {
+        let content: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let counted = Counted {
+            inner: Cursor::new(content.clone()),
+            read: 0,
+        };
+        (content, counted)
+    }
+
+    #[test]
+    fn the_rest_is_read_in_doubling_pieces() {
+        let (content, mut counted) = file(1000);
+        let asked = Cell::new(0);
+        let keep = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let bytes = read_rest_of(&mut counted, content[..10].to_vec(), 1 << 20, &keep).unwrap();
+        assert_eq!(bytes, content);
+        assert_eq!(asked.get(), 7, "one look before each piece");
+        assert_eq!(counted.read, 990, "the head isn't read again");
+    }
+
+    #[test]
+    fn a_read_let_go_stops_before_the_next_piece() {
+        let (content, mut counted) = file(1000);
+        let asked = Cell::new(0);
+        let keep = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 2
+        };
+        let err = read_rest_of(&mut counted, content[..10].to_vec(), 1 << 20, &keep).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(counted.read, 30);
+    }
+
+    #[test]
+    fn a_file_too_long_is_not_read() {
+        let (content, mut counted) = file(1000);
+        assert!(read_rest_of(&mut counted, content[..10].to_vec(), 999, &|| true).is_err());
+        assert_eq!(counted.read, 0);
+        let (content, mut counted) = file(1000);
+        let bytes = read_rest_of(&mut counted, content[..10].to_vec(), 1000, &|| true).unwrap();
+        assert_eq!(bytes, content);
+    }
+
+    #[test]
+    fn a_head_that_is_the_whole_file_reads_nothing_more() {
+        let (content, mut counted) = file(10);
+        let bytes = read_rest_of(&mut counted, content.clone(), 1 << 20, &|| true).unwrap();
+        assert_eq!(bytes, content);
+        assert_eq!(counted.read, 0);
     }
 }
 
@@ -935,7 +995,6 @@ mod old_listing_tests {
 mod replace_tests {
     use super::*;
 
-    /// The new content replaces the old whole, and the temporary file doesn't stay behind.
     #[test]
     fn a_replaced_file_has_the_new_content_and_no_temporary_file_is_left() {
         let tmp_dir = tempfile::tempdir().unwrap();

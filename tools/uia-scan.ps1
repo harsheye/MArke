@@ -1,10 +1,3 @@
-# Starts a built Arke (target\debug\arke.exe) with a throwaway profile and checks what UI Automation
-# sees of it, the way a screen reader or the keyboard does: controls without names, buttons that
-# cannot be invoked, focusable elements that are not in the tree, and a Tab walk that must move
-# focus and come back round (no keyboard trap). Used by uia-scan.yml.
-#   -CheckDesktop       only checks that the runner has an interactive desktop that can show a window
-#   -Page folder|home   which page to scan
-#   -Enforce            exit 1 when a check fails (without it the findings are reported only)
 [CmdletBinding(PositionalBinding = $false)]
 param(
   [ValidateSet('folder', 'home')] [string] $Page = 'folder',
@@ -46,7 +39,6 @@ public static class W {
     EnumWindows((h, l) => { if (IsWindowVisible(h) && Class(h) == "ConsoleWindowClass") { ShowWindow(h, 6); n++; } return true; }, IntPtr.Zero);
     return n;
   }
-  // The largest visible top-level window of process `pid` that is not a console.
   public static IntPtr WindowOf(uint pid) {
     IntPtr best = IntPtr.Zero; long area = 0;
     EnumWindows((h, l) => {
@@ -59,7 +51,6 @@ public static class W {
     }, IntPtr.Zero);
     return best;
   }
-  // SetForegroundWindow is refused unless the process just had input: a tap on Alt counts.
   public static void Front(IntPtr h) {
     keybd_event(0x12, 0, 0, IntPtr.Zero); keybd_event(0x12, 0, 2, IntPtr.Zero);
     SetForegroundWindow(h);
@@ -77,7 +68,6 @@ function Fail-Desktop($why) {
   exit 1
 }
 
-# ---- 1. Can this runner show a window at all? ----
 if ($CheckDesktop) {
   $width = [W]::GetSystemMetrics(0); $height = [W]::GetSystemMetrics(1)
   Say "UserInteractive=$([Environment]::UserInteractive), screen ${width}x$height"
@@ -95,7 +85,6 @@ if ($CheckDesktop) {
   exit 0
 }
 
-# ---- 2. Start Arke on a throwaway profile ----
 $profileDir = Join-Path $env:RUNNER_TEMP "arke-profile-$Page"
 Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$profileDir\Roaming\Arke", "$profileDir\Local" | Out-Null
@@ -106,7 +95,6 @@ $settings = @{ whats_new_auto = $false; keep_running = $false; update_auto = $fa
 $env:APPDATA = "$profileDir\Roaming"; $env:LOCALAPPDATA = "$profileDir\Local"
 $env:ARKE_NO_FOLDER_HANDLER = '1'; $env:ARKE_UNINSTALL_SANDBOX = '1'; $env:ARKE_NO_TRAY = '1'
 
-# A folder with a few files and subfolders, for the folder page. Home starts without a path.
 $fixture = Join-Path $env:RUNNER_TEMP 'uia-fixture'
 Remove-Item $fixture -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$fixture\alpha", "$fixture\beta", "$fixture\gamma" | Out-Null
@@ -134,7 +122,6 @@ $root = $AE::FromHandle($window)
 $descendants = [System.Windows.Automation.TreeScope]::Descendants
 $anything = [System.Windows.Automation.Condition]::TrueCondition
 
-# Waits until the tree stops growing, so the page is loaded before it is scanned.
 $count = -1; $stable = 0
 for ($i = 0; $i -lt 30 -and $stable -lt 3; $i++) {
   $n = $root.FindAll($descendants, $anything).Count
@@ -148,7 +135,6 @@ try {
   $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save("$out\screen.png"); $g.Dispose(); $b.Dispose()
 } catch { Say "screenshot failed: $_" }
 
-# ---- 3. Scan the tree ----
 $findings = New-Object Collections.Generic.List[object]
 function Add-Finding($rule, $e, $note) {
   $findings.Add([pscustomobject]@{ Rule = $rule; Type = $e.Type; Name = $e.Name; Class = $e.Class; Id = $e.Id; Note = $note })
@@ -159,7 +145,7 @@ $needInvoke = 'Button', 'SplitButton', 'Hyperlink', 'MenuItem'
 $actionPatterns = 'Invoke|Toggle|ExpandCollapse|SelectionItem'
 
 $all = $root.FindAll($descendants, $anything)
-$known = @{}      # runtime id -> $true, for the "focused but not in the tree" check
+$known = @{}
 $types = @{}
 $elements = 0
 foreach ($el in $all) {
@@ -181,11 +167,10 @@ foreach ($el in $all) {
       $patterns = ($el.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ' '
       if ($patterns -notmatch $actionPatterns) { Add-Finding 'no-invoke' $info "no Invoke/Toggle/ExpandCollapse/SelectionItem pattern (has: $patterns)" }
     }
-  } catch { }  # the element went away while it was read
+  } catch { }
 }
 Say "scanned $elements elements: $(($types.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')"
 
-# ---- 4. Tab walk ----
 function Focus-Now {
   try {
     $e = $AE::FocusedElement
@@ -212,7 +197,7 @@ $prev = $start; $stuck = 0; $maxStuck = 0; $cycle = 0; $moves = 0
 for ($n = 1; $n -le $Tabs; $n++) {
   [W]::Tab()
   $f = $null
-  for ($w = 0; $w -lt 8; $w++) {    # up to ~2 s for focus to settle on something new
+  for ($w = 0; $w -lt 8; $w++) {
     Start-Sleep -Milliseconds 250
     $f = Focus-Now
     if ($f -and (-not $prev -or $f.Key -ne $prev.Key)) { break }
@@ -225,8 +210,6 @@ for ($n = 1; $n -le $Tabs; $n++) {
   }
   if ($f.Pid -ne $arkePid) { $walkFail.Add("Tab ${n}: focus left Arke (process $($f.Pid): $(Label $f))"); break }
   if (-not $known.ContainsKey($f.Key)) {
-    # Some elements only exist while focus is on them (the address bar's edit box, the search
-    # options): read the tree again now. Found there is fine; still missing is a real finding.
     foreach ($el in $root.FindAll($descendants, $anything)) {
       try { $known[($el.GetRuntimeId() -join '.')] = $true } catch { }
     }
@@ -245,7 +228,6 @@ if ($moves -lt 2 -or $distinct -lt 3) { $walkFail.Add("focus did not move: $move
 if ($maxStuck -ge 3) { $walkFail.Add("keyboard trap: focus stayed on one element (or on nothing) for $maxStuck Tab presses in a row") }
 if (-not $cycle -and $walkFail.Count -eq 0) { $walkFail.Add("focus never came back to the start element within $Tabs presses (no cycle)") }
 
-# ---- 5. Report ----
 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
 Copy-Item "$profileDir\Local\Arke\arke.log" $out -ErrorAction SilentlyContinue
 
@@ -282,7 +264,6 @@ Sum ''; Sum '</details>'; Sum ''
 if ($grouped.Count) { $grouped | Export-Csv "$out\findings.csv" -NoTypeInformation }
 
 $failed = $walkFail.Count -gt 0 -or $grouped.Count -gt 0
-# Report-only runs succeed with findings; a harness failure (nothing was tested) always fails.
 if ($harnessFail) { Say 'FAILED: the scan could not run'; exit 1 }
 if ($failed -and $Enforce) { Say 'FAILED'; exit 1 }
 Say $(if ($failed) { 'findings reported (not enforced)' } else { 'clean' })

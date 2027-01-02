@@ -1,12 +1,6 @@
-# Writes crates/core/data/pinyin.txt: the most common Mandarin reading of every character in CJK
-# Unified Ideographs (U+4E00-U+9FFF), Simplified and Traditional, without tones.
-#
 # The readings come from the Unicode CLDR "Han-Latin" transform in the ICU that ships with
 # Windows 10 1903 and later (System32\icu.dll), so nothing is downloaded and no crate is added.
 # CLDR and ICU data are under the Unicode License v3 (https://www.unicode.org/license.txt).
-# Characters read more than one way are listed by hand in crates/core/src/pinyin.rs (`MORE`).
-#
-# Usage: powershell -File tools/gen-pinyin.ps1
 
 $ErrorActionPreference = 'Stop'
 $out = Join-Path $PSScriptRoot '..\crates\core\data\pinyin.txt'
@@ -30,7 +24,6 @@ public static class HanLatin {
     [DllImport("icu.dll")]
     static extern void utrans_close(IntPtr trans);
 
-    // A reading without its tone marks; u with a diaeresis becomes v, as pinyin keyboards type it.
     static string Toneless(string latin) {
         var sb = new StringBuilder();
         foreach (var c in latin.Normalize(NormalizationForm.FormD)) {
@@ -59,7 +52,6 @@ public static class HanLatin {
                 utrans_transUChars(trans, buf, ref len, buf.Length, 0, ref limit, ref status);
                 if (status > 0) continue;
                 var latin = new string(buf, 0, len);
-                // Left as it was: no reading.
                 if (latin.Length == 1 && latin[0] == (char)cp) continue;
                 var syllable = Toneless(latin);
                 if (syllable.Length == 0) continue;

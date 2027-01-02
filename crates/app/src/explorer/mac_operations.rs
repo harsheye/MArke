@@ -68,7 +68,7 @@ fn folder_metadata_and_progress() {
         b"marker\n"
     );
     assert_eq!(progress.bytes.load(Relaxed), bytes.len() as u64);
-    assert_eq!(progress.work_done.load(Relaxed), bytes.len() as u64);
+    assert_eq!(progress.work().done, bytes.len() as u64);
 }
 #[test]
 fn conflict_choices_and_late_changes() {

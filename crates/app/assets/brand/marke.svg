@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+ <defs>
+  <linearGradient id="base" x2="0.2" y2="1"><stop stop-color="#243659"/><stop offset="1" stop-color="#0c1327"/></linearGradient>
+  <linearGradient id="back" x2="0" y2="1"><stop stop-color="#ffda78"/><stop offset="1" stop-color="#e47719"/></linearGradient>
+  <linearGradient id="front" x2="0.35" y2="1"><stop stop-color="#ffdf79"/><stop offset="1" stop-color="#f49a26"/></linearGradient>
+ </defs>
+ <rect x="100" y="112" width="824" height="824" rx="190" fill="#090d1b" opacity=".16"/>
+ <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#base)" stroke="#425579" stroke-width="4"/>
+ <path fill="url(#back)" d="M202 337Q202 277 262 277H405Q431 277 450 296L496 342H762Q822 342 822 402V679Q822 747 754 747H270Q202 747 202 679Z"/>
+ <rect x="239" y="374" width="546" height="280" rx="34" fill="#fff4d4"/>
+ <path fill="url(#front)" d="M190 468Q186 412 242 412H782Q838 412 834 468L816 691Q811 754 746 754H278Q213 754 208 691Z"/>
+ <path d="M381 654V510L512 619L643 510V654" stroke="#192540" stroke-width="55" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

@@ -1,13 +1,10 @@
-//! Split archives: `x.7z.001` and `x.zip.001` sets (one archive cut into pieces), and zips written
-//! as `x.z01`, `x.z02`... with `x.zip` as the last disk (central directory with disk numbers).
-//!
-//! The split zips are written by hand here: no Rust writer makes them, and the point is how the
-//! entries sit across the disks (one entry's data running over a disk boundary, offsets with and
-//! without the spanning marker).
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 
 use super::*;
 
-/// Bytes that don't compress, the same for the same `seed`.
 fn noise(len: usize, seed: u32) -> Vec<u8> {
     let mut x = seed.wrapping_mul(2_654_435_761) | 1;
     (0..len)
@@ -20,8 +17,6 @@ fn noise(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-/// Cuts `src` into `chunk` byte volumes `src.001`, `src.002`..., removes `src` and returns the
-/// volumes with what each holds.
 fn split_volumes(src: &Path, chunk: usize) -> Vec<(PathBuf, Vec<u8>)> {
     let bytes = fs::read(src).unwrap();
     fs::remove_file(src).unwrap();
@@ -65,8 +60,6 @@ fn a_set_is_opened_from_its_first_volume() {
     assert_eq!(archive_kind("x.7z.001"), Some(ArchiveKind::SevenZip));
     assert_eq!(archive_kind("X.ZIP.001"), Some(ArchiveKind::Zip));
     assert_eq!(archive_kind("x.zip"), Some(ArchiveKind::Zip));
-    // The others are parts of it, not archives to open; and pieces that don't say what they
-    // make aren't one.
     for name in [
         "x.7z.002",
         "x.zip.010",
@@ -104,7 +97,6 @@ fn a_split_7z_extracts_and_names_a_missing_part() {
     assert!(volumes.len() >= 3, "{}", volumes.len());
     let first = &volumes[0].0;
 
-    // Listed without extracting, then extracted, with progress over the whole set.
     let listing = list_path(ArchiveKind::SevenZip, first, 10, &fake_big5).unwrap();
     assert_eq!((listing.files, listing.complete), (3, true));
     let progress = Mutex::new(Vec::new());
@@ -122,7 +114,6 @@ fn a_split_7z_extracts_and_names_a_missing_part() {
     assert_eq!(last.done, last.total);
     assert_eq!(last.total, 150_000 + 90_000 + 600);
 
-    // A volume in the middle gone, then the last one: each is named, and nothing is written.
     let (middle, last_volume) = (&volumes[1], volumes.last().unwrap());
     fs::remove_file(&middle.0).unwrap();
     let gone = sb.0.join("gone");
@@ -182,10 +173,6 @@ fn a_split_zip_extracts_on_one_thread_and_on_several() {
     assert!(is_missing(&result, "x.zip.002"), "{result:?}");
 }
 
-/// Writes a zip of stored `entries` as `dir/stem.z01`, `.z02`... and `dir/stem.zip`, each disk
-/// `disk_size` bytes but the last, which also holds the central directory. Entry data runs over
-/// the disk boundaries. `marker_counted`: the offsets on disk 0 include the 4 byte spanning
-/// marker (as WinZip writes them) or not.
 fn write_spanned(
     dir: &Path,
     stem: &str,
@@ -221,9 +208,9 @@ fn write_spanned(
         directory.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
         directory.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
         directory.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
-        directory.extend_from_slice(&[0; 4]); // extra and comment lengths
+        directory.extend_from_slice(&[0; 4]);
         directory.extend_from_slice(&u16::try_from(disk).unwrap().to_le_bytes());
-        directory.extend_from_slice(&[0; 6]); // attributes
+        directory.extend_from_slice(&[0; 6]);
         directory.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
         directory.extend_from_slice(name.as_bytes());
     }
@@ -279,7 +266,6 @@ fn a_zip_with_z01_parts_lists_and_extracts() {
         assert_files(&out, &files);
     }
 
-    // A part gone: the first one missing is named, and nothing is extracted.
     let zip = sb.0.join("counted.zip");
     let z02 = sb.0.join("counted.z02");
     let kept = fs::read(&z02).unwrap();
@@ -315,8 +301,6 @@ fn a_zip_on_many_disks_extracts_on_several_threads() {
     }
 }
 
-/// Sets other programs made (7-Zip, WinRAR): every archive in the folder `ARKE_SPLIT_DIR`,
-/// extracted on one and on four threads, holds what is in its `src`. By hand.
 #[test]
 #[ignore = "needs split archives made by other programs in ARKE_SPLIT_DIR"]
 fn real_sets_extract() {
@@ -350,7 +334,6 @@ fn an_ordinary_zip_never_looks_for_parts() {
     let sb = Sandbox::new("split-none");
     let zip = sb.0.join("plain.zip");
     write_zip(&zip, &[(b"a.txt", b"hello")]);
-    // A file that looks like its first disk is none of its business.
     fs::write(sb.0.join("plain.z01"), b"not a disk").unwrap();
     let out = sb.0.join("out");
     let summary = extract_set(&zip, &out, 1).unwrap();
