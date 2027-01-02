@@ -108,7 +108,7 @@ impl Explorer {
         if self.columns_active() && event.position.x < self.marquee_origin().x {
             return;
         }
-        let additive = event.modifiers.control;
+        let additive = super::selection::selection_modifiers(event.modifiers).control;
         // Click on empty space clears the selection, like Explorer.
         let base = if self.search.mode {
             self.search_marquee_base(additive)
@@ -145,14 +145,14 @@ impl Explorer {
             .view()
             .and_then(|v| v.get(ix).map(|e| self.selection.contains(&e.name)))
             .unwrap_or(false);
-        if selected
-            || is_double_click(event.click_count)
-            || !self.marquee_allowed()
-            || !self.press_on_blank(ix, on_name, event.position, window)
+        let stretch = cfg!(target_os = "macos") && event.modifiers.shift;
+        if !self.marquee_allowed()
+            || (!stretch && (selected || is_double_click(event.click_count)
+                || !self.press_on_blank(ix, on_name, event.position, window)))
         {
             return None;
         }
-        Some(if event.modifiers.control {
+        Some(if super::selection::selection_modifiers(event.modifiers).control {
             self.selection.names().cloned().collect()
         } else {
             Vec::new()

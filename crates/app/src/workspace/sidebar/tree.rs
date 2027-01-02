@@ -1618,6 +1618,19 @@ impl Workspace {
 }
 
 impl Sidebar {
+    pub(super) fn sync_follow_setting(&mut self, cx: &mut App) {
+        if cfg!(target_os = "macos") && !SettingsStore::global(cx).read(cx).settings.sidebar_follow {
+            if let Some(cancel) = self.follow_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.followed = None;
+            self.reveal.set(false);
+            for path in self.tree_auto.drain() {
+                self.tree.follow_close(&path);
+            }
+        }
+    }
+
     /// The tree follows the folder (#241). Drawing can't change the tree, so following runs right
     /// after this frame, once per change of folder (or of This PC's places, which load later).
     pub(super) fn schedule_follow(

@@ -105,7 +105,27 @@ pub(crate) fn scan(
         fileattr: FILE,
         forkattr: 0,
     };
-    let mut buf = [0u8; 32768];
+    // Reuse the bulk buffer across directories on each size worker.
+    thread_local! {
+        static BUFFER: std::cell::RefCell<[u8; 32768]> = const { std::cell::RefCell::new([0; 32768]) };
+    }
+    BUFFER.with(|slot| {
+        if let Ok(mut buf) = slot.try_borrow_mut() {
+            scan_bulk(dir, seen, each, &fd, &mut attrs, &mut *buf)
+        } else {
+            scan_bulk(dir, seen, each, &fd, &mut attrs, &mut [0; 32768])
+        }
+    })
+}
+
+fn scan_bulk(
+    dir: &Path,
+    seen: &mut HashSet<u64>,
+    each: &mut dyn FnMut(SizeItem),
+    fd: &std::fs::File,
+    attrs: &mut libc::attrlist,
+    buf: &mut [u8],
+) -> io::Result<()> {
     let mut first = true;
     loop {
         // SAFETY: the descriptor remains open and both pointers refer to live,
@@ -113,7 +133,7 @@ pub(crate) fn scan(
         let count = unsafe {
             libc::getattrlistbulk(
                 fd.as_raw_fd(),
-                std::ptr::from_mut(&mut attrs).cast(),
+                std::ptr::from_mut(&mut *attrs).cast(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 0,
@@ -210,5 +230,18 @@ mod tests {
         assert_eq!((size.bytes, size.files, size.partial), (expected, 2, false));
         assert_eq!(found[0].modified, child.metadata().unwrap().modified().ok());
         assert_eq!(found[0].size, size);
+        for depth in [0, 1, 2] {
+            let mut progress = 0;
+            let walk = crate::dirsize::SizeWalk {
+                cancel: &AtomicBool::new(false),
+                turn: None,
+                known: &|_, _| None,
+            };
+            let actual = crate::dirsize::display_size_with_progress(
+                &crate::fs::RealFs, root, depth, &walk, &mut |_| {}, &mut |delta| progress += delta,
+            );
+            assert_eq!(actual, Some(size));
+            assert_eq!(progress, expected);
+        }
     }
 }

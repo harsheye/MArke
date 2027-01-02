@@ -1,0 +1,88 @@
+Preserve Control-left clicks for Marke selection on macOS.
+
+diff --git a/src/window.rs b/src/window.rs
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -10,7 +10,7 @@
+ use gpui::{
+     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
+     ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
+-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
++    Modifiers, ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+     Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+     SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
+@@ -3081,64 +3081,16 @@
+         ) {
+             lock.cursor_visible.store(true, Ordering::Relaxed);
+         }
+-
+-        match &mut event {
+-            PlatformInput::MouseDown(
+-                event @ MouseDownEvent {
+-                    button: MouseButton::Left,
+-                    modifiers: Modifiers { control: true, .. },
+-                    ..
+-                },
+-            ) => {
+-                // On mac, a ctrl-left click should be handled as a right click.
+-                *event = MouseDownEvent {
+-                    button: MouseButton::Right,
+-                    modifiers: Modifiers {
+-                        control: false,
+-                        ..event.modifiers
+-                    },
+-                    click_count: 1,
+-                    ..*event
+-                };
+-            }
+
+-            // Handles focusing click.
+-            PlatformInput::MouseDown(
+-                event @ MouseDownEvent {
+-                    button: MouseButton::Left,
+-                    ..
+-                },
+-            ) if (lock.first_mouse) => {
+-                *event = MouseDownEvent {
+-                    first_mouse: true,
+-                    ..*event
+-                };
+-                lock.first_mouse = false;
+-            }
+-
+-            // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
+-            // the ctrl-left_up to avoid having a mismatch in button down/up events if the
+-            // user is still holding ctrl when releasing the left mouse button
+-            PlatformInput::MouseUp(
+-                event @ MouseUpEvent {
+-                    button: MouseButton::Left,
+-                    modifiers: Modifiers { control: true, .. },
+-                    ..
+-                },
+-            ) => {
+-                *event = MouseUpEvent {
+-                    button: MouseButton::Right,
+-                    modifiers: Modifiers {
+-                        control: false,
+-                        ..event.modifiers
+-                    },
+-                    click_count: 1,
+-                    ..*event
+-                };
+-            }
+-
+-            _ => {}
+-        };
++        // Marke uses Control-left for selection. Preserve the physical button
++        // on both press and release, including when Control changes mid-drag.
++        if let PlatformInput::MouseDown(event) = &mut event
++            && event.button == MouseButton::Left
++            && lock.first_mouse
++        {
++            event.first_mouse = true;
++            lock.first_mouse = false;
++        }
+
+         match &event {
+             PlatformInput::MouseDown(_) => {

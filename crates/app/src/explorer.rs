@@ -562,6 +562,8 @@ pub(crate) enum AppEvent {
     },
     /// One subfolder's size finished (None if unreadable).
     FolderSize {
+        progress: bool,
+        scan: Arc<std::sync::atomic::AtomicBool>,
         dir: PathBuf,
         name: Arc<str>,
         bytes: Option<u64>,
@@ -1029,6 +1031,7 @@ type SortJob = (
 /// ([`Explorer::ensure_sorted`]).
 #[derive(Default)]
 struct Resort {
+    size_refresh: Option<Task<()>>,
     /// The sort running in the background.
     inflight: Option<SortJob>,
     task: Option<Task<()>>,

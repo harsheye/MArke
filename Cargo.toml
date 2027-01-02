@@ -267,6 +267,7 @@ incremental = false
 # GPUI, its Windows and Linux platforms and its Linux renderer with Arke's changes on top
 # (third_party/README.md lists them). Re-apply when gpui-pre is upgraded.
 [patch.crates-io]
+gpui-pre-macos = { path = "third_party/gpui-pre-macos" }
 # Test windows build the accessibility tree, so tests can read it (#322).
 gpui-pre = { path = "third_party/gpui-pre" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows" }

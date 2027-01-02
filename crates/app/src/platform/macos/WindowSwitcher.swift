@@ -246,6 +246,11 @@ private struct FullScreenSpaces {
         }
     }
 
+    func activeWindow(for pid: pid_t) -> CGWindowID? {
+        let matches = current.filter { owners[$0] == pid }
+        return matches.count == 1 ? matches.first : nil
+    }
+
     static func read() -> Self {
         let handle = UnsafeMutableRawPointer(bitPattern: -2)
         guard let connection = dlsym(handle, "SLSMainConnectionID"),
@@ -263,9 +268,27 @@ private struct SwitchTarget: @unchecked Sendable {
     let frame: CGRect?
     let screen: ScreenWindow?
     let tier: WindowTier
-    let status: String
+    var status: String
     let element: AXUIElement?
     let localNumber: Int?
+
+    var heading: String { title.isEmpty ? name : title }
+    var displayHeading: String?
+
+    static func distinguish(_ targets: inout [Self]) {
+        let groups = Dictionary(grouping: targets.indices) { targets[$0].heading.lowercased() }
+        for indices in groups.values where indices.count > 1 {
+            let ordered = indices.sorted {
+                let a = targets[$0], b = targets[$1]
+                return (a.pid, a.screen?.id ?? 0, $0) < (b.pid, b.screen?.id ?? 0, $1)
+            }
+            for (offset, index) in ordered.enumerated() {
+                let item = targets[index]
+                let detail = item.heading == item.name ? "" : " · " + item.heading
+                targets[index].displayHeading = "\(item.name) #\(offset + 1)\(detail)"
+            }
+        }
+    }
 
     private static func isFullScreenFrame(_ frame: CGRect, title: String? = nil,
                                           screenSizes: [CGSize], allowToolbarInset: Bool = false) -> Bool {
@@ -432,7 +455,7 @@ private struct SwitchTarget: @unchecked Sendable {
     }
 
     static func sortTargets(_ targets: inout [Self], frontPid: pid_t?, keyWindowNumber: Int?,
-                            recencyLookup: (Self) -> Int) {
+                            frontWindowID: CGWindowID? = nil, recencyLookup: (Self) -> Int) {
         targets.sort { a, b in
             if a.tier != b.tier { return a.tier < b.tier }
             let seqA = recencyLookup(a)
@@ -440,13 +463,16 @@ private struct SwitchTarget: @unchecked Sendable {
             if seqA != seqB { return seqA > seqB }
             let r0 = a.tier == .foreground ? (a.screen?.rank ?? Int.max) : Int.max
             let r1 = b.tier == .foreground ? (b.screen?.rank ?? Int.max) : Int.max
-            return (r0, a.name, a.title) < (r1, b.name, b.title)
+            return (r0, a.name, a.title, a.pid, a.screen?.id ?? 0)
+                < (r1, b.name, b.title, b.pid, b.screen?.id ?? 0)
         }
-        if frontPid == getpid(), let keyWindowNumber,
-           let index = targets.firstIndex(where: { $0.localNumber == keyWindowNumber }), index > 0 {
-            let current = targets.remove(at: index)
-            targets.insert(current, at: 0)
-        } else if let index = targets.firstIndex(where: { $0.pid == frontPid && $0.tier == .foreground }), index > 0 {
+        let exact = targets.firstIndex { item in
+            guard item.pid == frontPid, item.tier == .foreground else { return false }
+            if frontPid == getpid(), let keyWindowNumber { return item.localNumber == keyWindowNumber }
+            return frontWindowID != nil && item.screen?.id == frontWindowID
+        }
+        if let index = exact ?? targets.firstIndex(where: { $0.pid == frontPid && $0.tier == .foreground }),
+           index > 0 {
             let current = targets.remove(at: index)
             targets.insert(current, at: 0)
         }
@@ -477,6 +503,16 @@ private struct SwitchTarget: @unchecked Sendable {
                                 element: elements[record.id], localNumber: nil))
         }
         return targets
+    }
+
+    static func reconcileSpaces(_ spaces: FullScreenSpaces, targets: inout [Self]) {
+        // Chromium separates the toolbar and content. The content can be
+        // shorter than the display even when it owns a full-screen Space.
+        for i in targets.indices {
+            guard let id = targets[i].screen?.id, spaces.owners[id] == targets[i].pid,
+                  targets[i].tier == .foreground else { continue }
+            targets[i].status = "Full Screen"
+        }
     }
 
     @MainActor static func list(_ scope: SwitchScope) async -> [Self] {
@@ -548,6 +584,7 @@ private struct SwitchTarget: @unchecked Sendable {
         }
 
         let spaces = FullScreenSpaces.read()
+        reconcileSpaces(spaces, targets: &result)
         for (id, pid) in spaces.owners {
             guard !result.contains(where: { $0.screen?.id == id }),
                   let record = allRecords[pid]?.first(where: { $0.id == id }),
@@ -557,9 +594,10 @@ private struct SwitchTarget: @unchecked Sendable {
                                title: record.title ?? "", frame: record.frame, screen: record,
                                tier: .foreground, status: "Full Screen", element: elements[id], localNumber: nil))
         }
+        var frontWindowID = front.flatMap { onScreen[$0]?.first?.id }
         if let front, NSWorkspace.shared.frontmostApplication?.processIdentifier == front,
-           let current = spaces.current.first(where: { spaces.owners[$0] == front }),
-           spaces.current.filter({ spaces.owners[$0] == front }).count == 1 {
+           let current = spaces.activeWindow(for: front) {
+            frontWindowID = current
             recordActive(pid: front, windowID: current)
         }
         let liveIDs = Set(allRecords.values.flatMap { $0.map(\.id) }).union(result.compactMap { $0.screen?.id })
@@ -573,7 +611,7 @@ private struct SwitchTarget: @unchecked Sendable {
 
         Self.sortTargets(&result, frontPid: front,
                          keyWindowNumber: NSApp.keyWindow?.windowNumber,
-                         recencyLookup: { Self.recency(of: $0) })
+                         frontWindowID: frontWindowID, recencyLookup: { Self.recency(of: $0) })
         return result
     }
 
@@ -586,7 +624,10 @@ private struct SwitchTarget: @unchecked Sendable {
             if !title.isEmpty { return attribute(window, kAXTitleAttribute) as? String == title }
             return frame != nil && axFrame(of: window) == frame
         }
-        return matches.count == 1 ? matches[0] : nil
+        if matches.count == 1 { return matches[0] }
+        guard let frame else { return nil }
+        let positioned = matches.filter { axFrame(of: $0) == frame }
+        return positioned.count == 1 ? positioned[0] : nil
     }
 
     static func windowMenuIndex(_ labels: [String], title: String) -> Int? {
@@ -606,8 +647,16 @@ private struct SwitchTarget: @unchecked Sendable {
         }
         let records = ScreenWindow.inventory(onScreenOnly: false)[pid] ?? []
         let record = records.first(where: { $0.id == id })
-        let rawLabel = record?.title ?? ""
-        let label = (!rawLabel.isEmpty && records.filter({ $0.title == rawLabel }).count == 1) ? rawLabel : ""
+        guard let record else { return false }
+        // A browser's toolbar and menu strip are separate WindowServer
+        // records. They are not additional choices in its Window menu.
+        let label = record.title.flatMap { $0.isEmpty ? nil : $0 } ?? title
+        if label.isEmpty {
+            let candidates = records.filter { $0.frame.width >= 200 && $0.frame.height >= 160 }
+            guard candidates.count == 1, candidates.first?.id == id else { return false }
+        } else if records.contains(where: { $0.id != id && $0.title == label }) {
+            return false
+        }
         guard let bar = attribute(app, kAXMenuBarAttribute),
               CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
         for entry in children(bar as! AXUIElement) {
@@ -629,18 +678,41 @@ private struct SwitchTarget: @unchecked Sendable {
         if pid == getpid(), let number = localNumber ?? screen.map({ Int($0.id) }),
            let window = NSApp.window(withWindowNumber: number) {
             if NSApp.isHidden { NSApp.unhide(nil) }
-            if !NSApp.isActive { NSApp.activate() }
             if window.isMiniaturized { window.deminiaturize(nil) }
+            let acrossSpaces = !window.isOnActiveSpace || !FullScreenSpaces.read().current.isEmpty
             window.orderFrontRegardless()
             window.makeKey()
             if window.canBecomeMain { window.makeMain() }
+            if !NSApp.isActive { NSApp.activate() }
+            if acrossSpaces, Bundle.main.bundleURL.pathExtension == "app" {
+                let started = ProcessInfo.processInfo.systemUptime
+                let previous = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                Self.pendingFocus = Task { @MainActor [weak window] in
+                    try? await Task.sleep(for: .milliseconds(650))
+                    guard !Task.isCancelled, let window, window.windowNumber == number,
+                          window.isVisible, !window.isMiniaturized,
+                          !window.isOnActiveSpace || !NSApp.isActive || !window.isKeyWindow else { return }
+                    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    guard front == previous || front == getpid() else { return }
+                    let elapsed = ProcessInfo.processInfo.systemUptime - started
+                    guard ![CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
+                        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < elapsed
+                    }) else { return }
+                    // A local key window can still be on the hidden desktop.
+                    // Ask Launch Services to reactivate our existing instance.
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.createsNewApplicationInstance = false
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in }
+                }
+            }
             return
         }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
         if app.isHidden { app.unhide() }
         if NSApp.isActive {
             NSApp.yieldActivation(to: app)
-            _ = app.activate(options: [])
+            if status != "Full Screen" { _ = app.activate(options: []) }
         }
         let started = ProcessInfo.processInfo.systemUptime
         Self.pendingFocus = Task {
@@ -648,32 +720,92 @@ private struct SwitchTarget: @unchecked Sendable {
         }
     }
 
+    @MainActor private static func handoff(to app: NSRunningApplication, id: CGWindowID,
+                                            started: TimeInterval) async {
+        // Launch Services can reactivate our own instance when a background
+        // process cannot activate another app. Never reopen the browser by
+        // bundle URL: two profiles may be running from the same bundle.
+        guard !Task.isCancelled, !app.isTerminated, !NSApp.isActive,
+              Bundle.main.bundleURL.pathExtension == "app",
+              NSApp.windows.contains(where: { !($0 is NSPanel) && $0.isVisible && !$0.isMiniaturized })
+        else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = false
+        config.activates = true
+        guard let own = try? await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config),
+              own.processIdentifier == getpid() else { return }
+        for _ in 0..<12 {
+            if NSApp.isActive { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        guard !Task.isCancelled, !app.isTerminated, NSApp.isActive,
+              FullScreenSpaces.read().owners[id] == app.processIdentifier,
+              ![CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
+                  CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < elapsed
+              }) else { return }
+        NSApp.yieldActivation(to: app)
+        _ = app.activate(options: [])
+    }
+
     private func applyFocus(_ app: NSRunningApplication, started: TimeInterval,
                             isolation: isolated (any Actor)?) async {
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, 0.12)
         var target = element
-        // A Space transition is asynchronous. A second activation can send
-        // the user back to the application's previous key window.
         if let id = screen?.id, status == "Full Screen" || FullScreenSpaces.read().owners[id] == pid {
-            guard !Task.isCancelled else { return }
-            if selectWindowMenu(axApp, id: id) {
-                await MainActor.run {
-                    if !Task.isCancelled && !app.isActive { _ = app.activate(options: []) }
+            // An AX success only acknowledges the request. Wait for the
+            // actual Space before retrying, and yield to any newer user input.
+            for delay in [0, 750, 900] {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                guard !Task.isCancelled, !app.isTerminated else { return }
+                if delay > 0 {
+                    let elapsed = ProcessInfo.processInfo.systemUptime - started
+                    if [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(where: {
+                        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < elapsed
+                    }) { return }
                 }
-                return
-            }
-            if target.flatMap(axNumber) != id {
-                target = (attribute(axApp, kAXWindowsAttribute) as? [AXUIElement])?.first { axNumber($0) == id }
-            }
-            guard !Task.isCancelled else { return }
-            if let target {
-                AXUIElementSetMessagingTimeout(target, 0.15)
-                let result = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
-                if result != .success { NSLog("Fullscreen raise pid %d window %u failed %d", pid, id, result.rawValue) }
-            }
-            await MainActor.run {
-                if !Task.isCancelled && !app.isActive { _ = app.activate(options: []) }
+                let spaces = FullScreenSpaces.read()
+                let front = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+                let shown = ScreenWindow.inventory()[pid]?.contains { $0.id == id } == true
+                if front == pid && shown && (spaces.owners[id] == nil || spaces.current.contains(id)) {
+                    await Self.recordActive(pid: pid, windowID: id)
+                    return
+                }
+                if delay == 900 { return }
+                // AXRaise can make an app active without leaving the old
+                // desktop. Request activation by PID before any AX work.
+                let accepted = await MainActor.run {
+                    !Task.isCancelled && app.activate(options: [])
+                }
+                guard !Task.isCancelled else { return }
+                if accepted, delay == 0, front != pid, spaces.owners[id] == pid,
+                   spaces.owners.values.filter({ $0 == pid }).count == 1,
+                   !shown {
+                    // Give macOS time to complete the initial transition.
+                    continue
+                }
+                if target.flatMap(axNumber) != id || delay > 0 {
+                    let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+                    target = windows.first { axNumber($0) == id }
+                }
+                guard !Task.isCancelled else { return }
+                if !accepted || delay > 0 {
+                    AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                }
+                if let target {
+                    AXUIElementSetMessagingTimeout(target, 0.15)
+                    AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, target)
+                    if AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success && delay == 0 {
+                        continue
+                    }
+                }
+                if delay > 0, spaces.owners[id] == pid, !shown, !accepted {
+                    await Self.handoff(to: app, id: id, started: started)
+                } else if !Task.isCancelled {
+                    _ = selectWindowMenu(axApp, id: id)
+                }
             }
             return
         }
@@ -806,6 +938,8 @@ private struct SwitchTarget: @unchecked Sendable {
         return CGEvent.tapIsEnabled(tap: tap)
     }
     var suspended = false
+    private var installedScope: SwitchScope?
+    private var localMonitor: Any?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var panel: NSPanel?
@@ -835,12 +969,46 @@ private struct SwitchTarget: @unchecked Sendable {
 
     func configure(mode: Int, previews: Bool) {
         let clamped = max(0, min(2, mode))
-        defaults.set(clamped, forKey: modeKey)
-        defaults.set(previews, forKey: previewKey)
+        if scope.rawValue != clamped { defaults.set(clamped, forKey: modeKey) }
+        if defaults.object(forKey: previewKey) as? Bool != previews {
+            defaults.set(previews, forKey: previewKey)
+        }
+        // Browser preferences change during navigation. Keep the active chord
+        // and its key-up state intact when the listener already matches.
+        if !suspended, installedScope == scope, receivingEvents || session != nil { return }
         install()
     }
 
+    // A swallowed session-tap key never reaches AppKit. Handle only events
+    // that actually arrive at our own window, before GPUI handles Tab.
+    private func localShortcut(_ event: NSEvent) -> NSEvent? {
+        guard !suspended, scope != .off, let cg = event.cgEvent else { return event }
+        switch event.type {
+        case .keyDown:
+            guard session != nil || (event.keyCode == 48 && event.modifierFlags.contains(.option))
+                else { return event }
+            return handle(.keyDown, cg) ? nil : event
+        case .keyUp:
+            return eaten.remove(Int(event.keyCode)) != nil ? nil : event
+        case .flagsChanged:
+            if session != nil && !released && !event.modifierFlags.contains(.option) { finish() }
+            return event
+        default: return event
+        }
+    }
+
+    private func monitorLocalShortcuts() {
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
+            [weak self] event in
+            guard let self else { return event }
+            return self.localShortcut(event)
+        }
+    }
+
     func install() {
+        installedScope = nil
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        localMonitor = nil
         cancel()
         stopFocusWatcher()
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
@@ -850,9 +1018,10 @@ private struct SwitchTarget: @unchecked Sendable {
         eaten.removeAll()
         pressed.removeAll()
         rules = defaults.bool(forKey: enabledKey) ? Shortcut.parse(defaults.string(forKey: rulesKey) ?? Shortcut.presets) ?? [:] : [:]
-        guard !suspended, scope != .off || !rules.isEmpty, geteuid() != 0, AXIsProcessTrusted() else {
-            return
-        }
+        guard !suspended, scope != .off || !rules.isEmpty, geteuid() != 0 else { return }
+        if scope != .off { monitorLocalShortcuts() }
+        installedScope = scope
+        guard AXIsProcessTrusted() else { return }
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) {
             $0 | (1 << $1.rawValue)
         }
@@ -1055,6 +1224,7 @@ private struct SwitchTarget: @unchecked Sendable {
             let targets = await SwitchTarget.list(mode)
             guard session == id else { return }
             all = targets
+            SwitchTarget.distinguish(&all)
             loading = false
             filter(reset: false)
             if released { finish() }
@@ -1083,7 +1253,7 @@ private struct SwitchTarget: @unchecked Sendable {
 
     private func filter(reset: Bool = true) {
         if reset { selection.index = 0 }
-        filtered = all.filter { selection.matches($0.name + " " + $0.title) }
+        filtered = all.filter { selection.matches($0.name + " " + ($0.displayHeading ?? $0.title)) }
         if !loading { move(0) }
     }
 
@@ -1214,7 +1384,7 @@ private struct SwitchTarget: @unchecked Sendable {
             let item = filtered[i]
             let isBackground = item.tier == .background
             let icon = NSRunningApplication(processIdentifier: item.pid)?.icon
-            let heading = item.title.isEmpty ? item.name : item.title
+            let heading = item.displayHeading ?? item.heading
             let badge = NSImageView(frame: NSRect(x: rect.minX + 10, y: rect.maxY - 28, width: 20, height: 20))
             badge.image = icon
             badge.alphaValue = isBackground ? 0.65 : 1.0
@@ -1291,7 +1461,7 @@ private struct SwitchTarget: @unchecked Sendable {
             click.onWindowAction = { [weak self] kind in
                 self?.performTileAction(index: i, kind: kind)
             }
-            click.toolTip = [item.name, item.title, item.status].filter { !$0.isEmpty }.joined(separator: " · ")
+            click.toolTip = [item.displayHeading ?? item.name, item.displayHeading == nil ? item.title : "", item.status].filter { !$0.isEmpty }.joined(separator: " · ")
             click.setAccessibilityLabel(click.toolTip)
             root.addSubview(click)
         }
@@ -1316,6 +1486,7 @@ private struct SwitchTarget: @unchecked Sendable {
             let targets = await SwitchTarget.list(mode)
             guard session == activeSession, !released else { return }
             all = targets
+            SwitchTarget.distinguish(&all)
             filter(reset: false)
         }
     }
@@ -1359,7 +1530,19 @@ private struct SwitchTarget: @unchecked Sendable {
     private func trackFrontWindow() {
         guard tap != nil, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
         if observedPID != pid { observeFocusedWindow(pid) }
-        SwitchTarget.rememberFocus(pid: pid, window: focusedElement(pid))
+        if pid == getpid() {
+            // The key-window notification already runs on our AppKit thread.
+            // Do not synchronously query our own Accessibility server here.
+            if let window = NSApp.keyWindow, !(window is NSPanel), window.windowNumber > 0 {
+                SwitchTarget.recordActive(pid: pid, windowID: CGWindowID(window.windowNumber))
+            }
+            return
+        }
+        if let id = FullScreenSpaces.read().activeWindow(for: pid) {
+            SwitchTarget.recordActive(pid: pid, windowID: id)
+        } else {
+            SwitchTarget.rememberFocus(pid: pid, window: focusedElement(pid))
+        }
     }
 
     private func cacheSpaceWindows(warmList: Bool = false) {

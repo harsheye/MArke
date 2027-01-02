@@ -30,6 +30,13 @@ pub(super) enum OnRelease {
     Unselect,
 }
 
+pub(super) fn selection_modifiers(mut m: gpui::Modifiers) -> gpui::Modifiers {
+    if cfg!(target_os = "macos") {
+        m.control |= m.platform;
+    }
+    m
+}
+
 /// What a left press on item `ix` of `list` does to `selection`, the same in a folder's list
 /// and in search results: Shift selects a range (keeping the rest with Ctrl), Ctrl toggles,
 /// a plain press selects only the item. A press on a selected item keeps the selection, as in
@@ -966,7 +973,7 @@ impl Explorer {
         self.press.row = true;
         // A press decides the selection; a pending point-to-select must not undo it.
         self.press.hover_pick = None;
-        let m = event.modifiers;
+        let m = selection_modifiers(event.modifiers);
         self.press.rename_wait = None;
         self.press.rename = None;
         let alt_props_opened = std::mem::take(&mut self.press.alt_props_opened);
@@ -1220,7 +1227,7 @@ impl Explorer {
         event: &gpui::ClickEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let m = event.modifiers();
+        let m = selection_modifiers(event.modifiers());
         if self.locked_row(ix) {
             return true;
         }

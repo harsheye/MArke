@@ -909,3 +909,7 @@ With them, tests read what a screen reader is given through `Window::debug_a11y_
 
 The `examples`, `tests` and `benches` folders and their
 `Cargo.toml` entries are left out. Offered upstream; drop this copy once a gpui-pre has it.
+
+## gpui-pre-macos 0.3.14
+
+Preserve Control-left presses and releases for multi-selection. Physical right-clicks still open context menus.

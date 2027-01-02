@@ -45,64 +45,92 @@ pub struct SubSize {
 
 type SubDir = (PathBuf, Option<SystemTime>);
 
-/// Adds one directory's files to `total` and returns its subfolders. `None` if unreadable.
+pub struct SizeWalk<'a> {
+    pub cancel: &'a AtomicBool,
+    pub turn: Option<&'a parking_lot::Mutex<()>>,
+    pub known: &'a dyn Fn(&Path, Option<SystemTime>) -> Option<DirSize>,
+}
+
+fn none_known(_: &Path, _: Option<SystemTime>) -> Option<DirSize> {
+    None
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the disk's turn is held for the whole listing, then handed on fairly"
+)]
 fn scan(
     seen: &mut Option<std::collections::HashSet<u64>>,
     fs: &dyn Fs,
     dir: &Path,
+    turn: Option<&parking_lot::Mutex<()>>,
     total: &mut DirSize,
 ) -> Option<Vec<SubDir>> {
     let mut dirs = Vec::new();
-    let mut each = |item| match item {
+    let held = turn.map(parking_lot::Mutex::lock);
+    let mut each = |item: SizeItem| match item {
         SizeItem::File(bytes) => {
             total.bytes += bytes;
             total.files += 1;
         }
         SizeItem::Dir { name, modified } => dirs.push((dir.join(name), modified)),
         SizeItem::Unreadable => total.partial = true,
-        // Links are skipped; the target is counted wherever it lives.
         SizeItem::Link | SizeItem::Skip => {}
     };
-    match seen {
+    let listed = match seen {
         Some(ids) => fs.scan_display_sizes(dir, ids, &mut each),
         None => fs.scan_sizes(dir, &mut each),
+    };
+    if let Some(held) = held {
+        parking_lot::MutexGuard::unlock_fair(held);
     }
-    .ok()?;
+    listed.ok()?;
     Some(dirs)
 }
 
-/// Total size of all files under `path`. `None` if cancelled or `path` itself is unreadable.
 pub fn dir_size(fs: &dyn Fs, path: &Path, cancel: &AtomicBool) -> Option<DirSize> {
-    walk(fs, path, cancel, &mut None)
+    let walk = SizeWalk {
+        cancel,
+        turn: None,
+        known: &none_known,
+    };
+    dir_size_with(&mut None, fs, path, &walk, &mut |_| {})
 }
 
-fn walk(
+fn dir_size_with(
+    seen: &mut Option<std::collections::HashSet<u64>>,
     fs: &dyn Fs,
     path: &Path,
-    cancel: &AtomicBool,
-    seen: &mut Option<std::collections::HashSet<u64>>,
+    walk: &SizeWalk<'_>,
+    progress: &mut dyn FnMut(u64),
 ) -> Option<DirSize> {
     crate::fs::debug_assert_not_ui_thread("dir_size", path);
     let mut total = DirSize::default();
     let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
     let mut first = true;
     while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if walk.cancel.load(Ordering::Relaxed) {
             return None;
         }
-        match scan(seen, fs, &dir, &mut total) {
-            Some(dirs) => stack.extend(dirs.into_iter().map(|(path, _)| path)),
+        let before = total.bytes;
+        match scan(seen, fs, &dir, walk.turn, &mut total) {
+            Some(dirs) => {
+                for (sub, modified) in dirs {
+                    match (walk.known)(&sub, modified) {
+                        Some(size) => total += size,
+                        None => stack.push(sub),
+                    }
+                }
+            }
             None if first => return None,
             None => total.partial = true,
         }
+        progress(total.bytes - before);
         first = false;
     }
     Some(total)
 }
 
-/// Like [`dir_size`], and also reports the totals of the subfolders up to `depth` levels below
-/// `path` as each one finishes, so opening one of them later finds its subfolders already
-/// computed. Walks exactly as much as [`dir_size`].
 pub fn dir_size_tree(
     fs: &dyn Fs,
     path: &Path,
@@ -110,10 +138,14 @@ pub fn dir_size_tree(
     cancel: &AtomicBool,
     found: &mut dyn FnMut(SubSize),
 ) -> Option<DirSize> {
-    tree(fs, path, depth, cancel, found, &mut None)
+    let walk = SizeWalk {
+        cancel,
+        turn: None,
+        known: &none_known,
+    };
+    dir_size_tree_with(fs, path, depth, &walk, found)
 }
 
-/// Like dir_size_tree, using allocated bytes on macOS for the browser.
 pub fn display_size_tree(
     fs: &dyn Fs,
     path: &Path,
@@ -121,35 +153,78 @@ pub fn display_size_tree(
     cancel: &AtomicBool,
     found: &mut dyn FnMut(SubSize),
 ) -> Option<DirSize> {
-    tree(
-        fs,
-        path,
-        depth,
+    let walk = SizeWalk {
         cancel,
-        found,
-        &mut Some(Default::default()),
-    )
+        turn: None,
+        known: &none_known,
+    };
+    display_size_tree_with(fs, path, depth, &walk, found)
 }
 
-fn tree(
+pub fn dir_size_tree_with(
     fs: &dyn Fs,
     path: &Path,
     depth: usize,
-    cancel: &AtomicBool,
+    walk: &SizeWalk<'_>,
     found: &mut dyn FnMut(SubSize),
+) -> Option<DirSize> {
+    tree(&mut None, fs, path, depth, walk, found, &mut |_| {})
+}
+pub fn display_size_tree_with(
+    fs: &dyn Fs,
+    path: &Path,
+    depth: usize,
+    walk: &SizeWalk<'_>,
+    found: &mut dyn FnMut(SubSize),
+) -> Option<DirSize> {
+    display_size_with_progress(fs, path, depth, walk, found, &mut |_| {})
+}
+
+/// Reports increments of allocated bytes, including reused subtrees exactly once.
+pub fn display_size_with_progress(
+    fs: &dyn Fs,
+    path: &Path,
+    depth: usize,
+    walk: &SizeWalk<'_>,
+    found: &mut dyn FnMut(SubSize),
+    progress: &mut dyn FnMut(u64),
+) -> Option<DirSize> {
+    tree(
+        &mut cfg!(target_os = "macos").then(std::collections::HashSet::new),
+        fs,
+        path,
+        depth,
+        walk,
+        found,
+        progress,
+    )
+}
+fn tree(
     seen: &mut Option<std::collections::HashSet<u64>>,
+    fs: &dyn Fs,
+    path: &Path,
+    depth: usize,
+    walk: &SizeWalk<'_>,
+    found: &mut dyn FnMut(SubSize),
+    progress: &mut dyn FnMut(u64),
 ) -> Option<DirSize> {
     crate::fs::debug_assert_not_ui_thread("dir_size_tree", path);
     if depth == 0 {
-        return walk(fs, path, cancel, seen);
+        return dir_size_with(seen, fs, path, walk, progress);
     }
-    if cancel.load(Ordering::Relaxed) {
+    if walk.cancel.load(Ordering::Relaxed) {
         return None;
     }
     let mut total = DirSize::default();
-    let dirs = scan(seen, fs, path, &mut total)?;
+    let dirs = scan(seen, fs, path, walk.turn, &mut total)?;
+    progress(total.bytes);
     for (dir, modified) in dirs {
-        match tree(fs, &dir, depth - 1, cancel, found, seen) {
+        if let Some(size) = (walk.known)(&dir, modified) {
+            total += size;
+            progress(size.bytes);
+            continue;
+        }
+        match tree(seen, fs, &dir, depth - 1, walk, found, progress) {
             Some(size) => {
                 total += size;
                 found(SubSize {
@@ -158,7 +233,7 @@ fn tree(
                     size,
                 });
             }
-            None if cancel.load(Ordering::Relaxed) => return None,
+            None if walk.cancel.load(Ordering::Relaxed) => return None,
             None => total.partial = true,
         }
     }

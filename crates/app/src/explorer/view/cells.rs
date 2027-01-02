@@ -784,6 +784,9 @@ pub(in crate::explorer) fn size_text(
     use super::super::sizes::FolderSize;
     if entry.is_dir_like() {
         match folder {
+            FolderSize::Known { bytes, fresh: false } if cfg!(target_os = "macos") => {
+                (format!("{}…", format_size_column(bytes)), true)
+            }
             FolderSize::Known { bytes, fresh } => (format_size_column(bytes), !fresh),
             FolderSize::Computing => ("…".to_owned(), true),
             FolderSize::Unknown => (String::new(), false),

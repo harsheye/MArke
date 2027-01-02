@@ -1,7 +1,20 @@
 import AppKit
 
 @main struct WindowSwitcherTests {
+    static func checkMappings() {
+        let rules = Shortcut.parse(Shortcut.presets)!
+        let source = Shortcut(key: 1, flags: CGEventFlags.maskControl.rawValue)
+        precondition(rules[source] == Shortcut(key: 1, flags: CGEventFlags.maskCommand.rawValue))
+        precondition(Shortcut.parse("ctrl+a = cmd+a\nctrl+a = cmd+b") == nil)
+        precondition(Shortcut.parse("ctrl+bogus = cmd+a") == nil)
+        precondition(Shortcut.parse("ctrl+shift+f12 = cmd+left")?.count == 1)
+    }
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--keyboard-only") {
+            checkMappings()
+            WindowSwitcher().checkKeyboard()
+            return
+        }
         for minimized in [true, false] {
             for hidden in [true, false] {
                 let fg = !minimized && !hidden
@@ -16,6 +29,15 @@ import AppKit
                        ["ManagedSpaceID": UInt64(9), "pid": pid_t(23), "fs_wid": CGWindowID(42)]]
         ]])
         precondition(spaces.current == [42] && spaces.owners == [41: 23, 42: 23])
+        precondition(spaces.activeWindow(for: 23) == 42 && spaces.activeWindow(for: 24) == nil)
+        let inset = CGRect(x: 0, y: 115, width: 3440, height: 1325)
+        var chromium = [CGWindowID(42), 54].map { id in
+            SwitchTarget(pid: 23, name: "Brave", title: "", frame: inset,
+                         screen: ScreenWindow(id: id, frame: inset, rank: 1, title: nil),
+                         tier: .foreground, status: "", element: nil, localNumber: nil)
+        }
+        SwitchTarget.reconcileSpaces(spaces, targets: &chromium)
+        precondition(chromium.map(\.status) == ["Full Screen", ""])
         let menu = ["Minimize", "", "Bring All to Front", "", "First", "Second"]
         precondition(SwitchTarget.windowMenuIndex(menu, title: "Second") == 5)
         for label in ["Minimize", "", "Missing", "Bring All to Front"] {
@@ -146,8 +168,18 @@ import AppKit
                                           scope: .active, screenSizes: [displaySize])
         precondition(Set(twoFull.compactMap { $0.screen?.id }) == [120,121])
 
-        // When AX returns nothing for an off-Space Desktop app while inside Full Screen,
-        // recoverOffSpaceWindows keeps real titled/large windows and skips 500x500/menu-bar/tiny placeholders.
+        var duplicates = twoFull + [SwitchTarget(pid: 888888, name: "Test", title: "Same",
+            frame: rect, screen: nil, tier: .foreground, status: "", element: nil, localNumber: nil)]
+        SwitchTarget.distinguish(&duplicates)
+        precondition(Set(duplicates.compactMap(\.displayHeading)).count == 3)
+        let originalLabels = duplicates.map(\.displayHeading)
+        duplicates.reverse()
+        SwitchTarget.distinguish(&duplicates)
+        precondition(duplicates.map(\.displayHeading) == Array(originalLabels.reversed()))
+        SwitchTarget.sortTargets(&duplicates, frontPid: 999999, keyWindowNumber: nil,
+                                 frontWindowID: 121) { $0.screen?.id == 120 ? 10 : 0 }
+        precondition(duplicates.first?.screen?.id == 121)
+
         let offSpaceRecovered = SwitchTarget.recoverOffSpaceWindows(
             pid: 999,
             name: "Docker Desktop",
@@ -192,6 +224,14 @@ import AppKit
         precondition(SwitchTarget.fallback(pid: 42, name: "Slow", hidden: true, scope: .active,
                                            visible: [record], records: [record], screenSizes: [desktop]).isEmpty)
 
+        for window in windows { window.title = "Identical title" }
+        for target in targets.reversed() {
+            target.focus()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            let front = ScreenWindow.inventory()[getpid()]?.first
+            precondition(front?.id == target.screen?.id)
+        }
+        WindowSwitcher.shared.checkLocalShortcut(windows[0], sibling: windows[1])
         for window in windows {
             precondition(visible.contains { Int($0.id) == window.windowNumber })
             window.orderOut(nil)
@@ -211,6 +251,7 @@ import AppKit
             }
         }
         RunLoop.main.add(check, forMode: .modalPanel)
+        checkMappings()
         WindowSwitcher.shared.options()
         WindowSwitcher.shared.checkPanel()
         print("Independent window IDs, MRU, full-screen siblings, Stage Manager, keyboard, panel, filtering and scopes passed.")
@@ -218,7 +259,88 @@ import AppKit
 }
 
 extension WindowSwitcher {
-    // Feed events directly into the handler, without a global tap or permissions.
+    func checkKeyboard() {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 1, keyDown: true)!
+        event.flags = [.maskControl, .maskShift]
+        precondition(keyboardAction(0) & 1 == 0)
+        precondition(!handle(.keyDown, event) && event.flags == [.maskControl, .maskShift])
+        precondition(keyboard.detected, "Connect a physical non-Apple keyboard for this check")
+        rules = Shortcut.parse(Shortcut.presets)!
+        for type in [CGEventType.keyDown, .keyUp] {
+            event.flags = [.maskControl, .maskShift]
+            precondition(!handle(type, event))
+            precondition(event.flags == [.maskCommand, .maskShift])
+            precondition(event.getIntegerValueField(.keyboardEventKeycode) == 1)
+        }
+        precondition(pressed.isEmpty)
+        print("Physical keyboard detected. Disabled pass-through and synthetic Ctrl+Shift+S down/up to Cmd+Shift+S passed.")
+    }
+    fileprivate func checkLocalShortcut(_ window: NSWindow, sibling: NSWindow) {
+        let old = defaults.object(forKey: modeKey)
+        defer { defaults.set(old, forKey: modeKey); cancel(); eaten.removeAll() }
+        defaults.set(SwitchScope.active.rawValue, forKey: modeKey)
+        func key(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: type == .flagsChanged ? "" : "\t",
+                charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: code)!
+        }
+        precondition(localShortcut(key(.keyDown, 48, [])) != nil && session == nil)
+        precondition(localShortcut(key(.keyDown, 48, .command)) != nil && session == nil)
+        precondition(localShortcut(key(.keyDown, 48, .option)) == nil && selection.index == 1)
+        precondition(localShortcut(key(.keyUp, 48, .option)) == nil)
+        precondition(localShortcut(key(.keyDown, 48, [.option, .shift])) == nil && selection.index == 0)
+        precondition(localShortcut(key(.flagsChanged, 58, [])) != nil && released)
+        cancel()
+        eaten.removeAll()
+        installedScope = scope
+        monitorLocalShortcuts()
+        defer {
+            if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+            localMonitor = nil
+            installedScope = nil
+        }
+        NSApp.sendEvent(key(.keyDown, 48, .option))
+        let started = session
+        precondition(started != nil && selection.index == 1)
+        configure(mode: scope.rawValue, previews: defaults.bool(forKey: previewKey))
+        precondition(session == started && selection.index == 1)
+        NSApp.sendEvent(key(.keyUp, 48, .option))
+        precondition(eaten.isEmpty)
+        let deadline = Date().addingTimeInterval(2)
+        while panel?.isVisible != true && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            NSApp.updateWindows()
+        }
+        precondition(panel?.isVisible == true && filtered.contains { $0.localNumber == window.windowNumber })
+        NSApp.sendEvent(key(.keyDown, 53, .option))
+        precondition(session == nil && panel?.isVisible == false)
+
+        // Exercise a quick release with a real, overlapping sibling window.
+        let local = [window, sibling].map { w in
+            SwitchTarget(pid: getpid(), name: "Marke", title: w.title, frame: w.frame,
+                         screen: nil, tier: .foreground, status: "", element: nil, localNumber: w.windowNumber)
+        }
+        window.orderFrontRegardless()
+        session = UUID()
+        all = local
+        filter()
+        NSApp.sendEvent(key(.keyDown, 48, .option))
+        NSApp.sendEvent(key(.keyUp, 48, .option))
+        precondition(selection.index == 1 && filtered[1].localNumber == sibling.windowNumber)
+        NSApp.sendEvent(key(.flagsChanged, 58, []))
+        let focusDeadline = Date().addingTimeInterval(1.5)
+        let ids = Set([window, sibling].map { CGWindowID($0.windowNumber) })
+        func frontSibling() -> CGWindowID? {
+            ScreenWindow.inventory()[getpid()]?.first { ids.contains($0.id) }?.id
+        }
+        while frontSibling() != CGWindowID(sibling.windowNumber) && Date() < focusDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            NSApp.updateWindows()
+        }
+        precondition(session == nil && frontSibling() == CGWindowID(sibling.windowNumber))
+    }
+
     fileprivate func checkPanel() {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         func press(_ code: CGKeyCode, _ flags: CGEventFlags = .maskAlternate) -> Bool {

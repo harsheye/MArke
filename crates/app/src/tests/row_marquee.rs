@@ -306,3 +306,26 @@ fn the_column_view_draws_a_marquee_from_beside_a_name(cx: &mut TestAppContext) {
     let name = drawn(cx, "name:b.txt");
     assert_drags(&view, cx, name.center(), "the name");
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_toggle_range_and_shift_drag(cx: &mut TestAppContext) {
+    let (view, cx) = open_rows(cx);
+    let a = drawn(cx, "name:a.txt").center();
+    let c = drawn(cx, "name:c.txt").center();
+    let names = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+    cx.simulate_click(a, Modifiers::none());
+    cx.simulate_click(c, Modifiers::control());
+    assert_eq!(names(cx), ["a.txt", "c.txt"]);
+    cx.simulate_click(c, Modifiers { platform: true, ..Modifiers::none() });
+    assert_eq!(names(cx), ["a.txt"]);
+    cx.simulate_click(a, Modifiers::shift());
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
+    cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::shift());
+    cx.run_until_parked();
+    let b = drawn(cx, "name:b.txt").center();
+    cx.simulate_mouse_move(b, Some(MouseButton::Left), Modifiers::shift());
+    cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::shift());
+    cx.run_until_parked();
+    assert_eq!(names(cx), ["a.txt", "b.txt"]);
+}

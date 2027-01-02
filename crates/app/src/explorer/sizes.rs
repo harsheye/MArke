@@ -181,6 +181,10 @@ impl SharedSizes {
     }
 
     fn get(&self, path: &Path) -> Option<Known> {
+        #[cfg(target_os = "macos")]
+        if path.is_absolute() && let Some(local) = path.to_str() {
+            return self.get_key(local);
+        }
         self.get_key(&key(path))
     }
 
@@ -355,6 +359,7 @@ impl SharedSizes {
         modified: Option<SystemTime>,
         reuse: bool,
         cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
     ) -> Option<DirSize> {
         let followed = self.follow(fs, path);
         let mut under_way = self.begin(path, SEED_DEPTH, followed);
@@ -376,9 +381,9 @@ impl SharedSizes {
             known: &known,
         };
         let size =
-            arke_core::dirsize::display_size_tree_with(fs, path, SEED_DEPTH, &walk, &mut |sub| {
+            arke_core::dirsize::display_size_with_progress(fs, path, SEED_DEPTH, &walk, &mut |sub| {
                 under_way.put(&sub.path, sub.size, sub.modified);
-            });
+            }, progress);
         drop(turn);
         let size = size?;
         under_way.put(path, size, modified);
@@ -390,7 +395,7 @@ impl SharedSizes {
         if let Some(bytes) = self.reusable(path, modified) {
             return Some(bytes);
         }
-        self.walk(fs, path, modified, true, cancel)
+        self.walk(fs, path, modified, true, cancel, &mut |_| {})
             .map(|size| size.bytes)
     }
 
@@ -602,7 +607,7 @@ pub(crate) struct FolderSizes {
 struct SizeQueue {
     dir: PathBuf,
     reuse: bool,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     turns: Arc<DiskTurns>,
     todo: Mutex<(Todo, usize)>,
 }
@@ -619,7 +624,13 @@ struct SizeWorker {
 
 impl SizeWorker {
     fn send(&self, name: Arc<str>, bytes: Option<u64>) {
+        self.report(name, bytes, false);
+    }
+
+    fn report(&self, name: Arc<str>, bytes: Option<u64>, progress: bool) {
         let _ = self.tx.send(AppEvent::FolderSize {
+            progress,
+            scan: Arc::clone(&self.queue.cancel),
             dir: self.queue.dir.clone(),
             name,
             bytes,
@@ -786,11 +797,10 @@ impl Explorer {
         if !self.media.update(cx, |m, _| m.media_allowed(&path)) {
             return;
         }
-        let home = cfg!(target_os = "macos") && path == crate::paths::home();
         let dirs: Subfolders = model
             .entries
             .iter()
-            .filter(|e| e.kind == EntryKind::Dir && !e.denied && (!home || personal_item(&e.name)))
+            .filter(|e| e.kind == EntryKind::Dir && !e.denied)
             .map(|e| (Arc::clone(&e.name), e.modified))
             .collect();
         self.folder_sizes.checked_version = model.version;
@@ -824,7 +834,7 @@ impl Explorer {
         self.folder_sizes.queue = Some(Arc::new(SizeQueue {
             dir: path,
             reuse,
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             turns: Arc::clone(&shared.turns),
             todo: Mutex::default(),
         }));
@@ -837,13 +847,10 @@ impl Explorer {
         if self.folder_sizes.waiting.is_empty() {
             return;
         }
-        let personal = cfg!(target_os = "macos")
-            && self.folder_sizes.dir.as_deref() == Some(crate::paths::home().as_path())
-            && crate::settings::SettingsStore::global(cx)
-                .read(cx)
-                .settings
-                .mac_user_files;
-        let names: Vec<Arc<str>> = if personal || self.sort.uses(arke_core::SortColumn::Size) {
+        // Search scope must not limit disk usage or size ordering.
+        let home = cfg!(target_os = "macos")
+            && self.folder_sizes.dir.as_deref() == Some(crate::paths::home().as_path());
+        let names: Vec<Arc<str>> = if home || self.sort.uses(arke_core::SortColumn::Size) {
             let in_list: Vec<Arc<str>> = self.model.as_ref().map_or_default(|m| {
                 m.entries
                     .iter()
@@ -932,7 +939,7 @@ impl Explorer {
                 guard
                     .0
                     .make_contiguous()
-                    .sort_by_key(|(name, _)| matches!(name.as_ref(), "System" | "Users"));
+                    .sort_by_key(|(name, _)| !matches!(name.as_ref(), "System" | "Users"));
             }
             let limit = if cfg!(target_os = "macos") { 4usize } else { 1 };
             let start = guard.0.len().min(limit.saturating_sub(guard.1));
@@ -952,11 +959,10 @@ impl Explorer {
             return;
         }
         self.folder_sizes.checked_version = model.version;
-        let home = cfg!(target_os = "macos") && model.path == crate::paths::home();
         let changed: Subfolders = model
             .entries
             .iter()
-            .filter(|e| e.kind == EntryKind::Dir && !e.denied && (!home || personal_item(&e.name)))
+            .filter(|e| e.kind == EntryKind::Dir && !e.denied)
             .filter(|e| self.folder_sizes.seen.get(&e.name) != Some(&e.modified))
             .map(|e| (Arc::clone(&e.name), e.modified))
             .collect();
@@ -1103,7 +1109,20 @@ impl Explorer {
                     worker.send(name, Some(size.bytes));
                     continue;
                 }
-                let size = shared.walk(&*fs, &full, modified, queue.reuse, cancel);
+                let mut last = Instant::now();
+                let mut bytes = 0;
+                let mut reported = 0;
+                let mut progress = |delta| {
+                    if cfg!(target_os = "macos") {
+                        bytes += delta;
+                        if bytes != reported && last.elapsed() >= Duration::from_millis(200) {
+                            worker.report(Arc::clone(&name), Some(bytes), true);
+                            reported = bytes;
+                            last = Instant::now();
+                        }
+                    }
+                };
+                let size = shared.walk(&*fs, &full, modified, queue.reuse, cancel, &mut progress);
                 if cancel.load(Ordering::Relaxed) {
                     worker.finish();
                     return;
@@ -1119,9 +1138,22 @@ impl Explorer {
         dir: &Path,
         name: Arc<str>,
         bytes: Option<u64>,
+        progress: bool,
         cx: &mut Context<Self>,
     ) {
         if self.folder_sizes.dir.as_deref() != Some(dir) {
+            return;
+        }
+        if progress {
+            if self.folder_sizes.pending.contains(&name) && let Some(bytes) = bytes {
+                let sizes = Arc::make_mut(&mut self.folder_sizes.sizes);
+                if sizes.get(&name).is_none_or(|old| *old < bytes) {
+                    sizes.insert(name, bytes);
+                    self.folder_sizes.rev += 1;
+                    self.ensure_sorted(cx);
+                    cx.notify();
+                }
+            }
             return;
         }
         self.folder_sizes.pending.remove(&name);
@@ -1481,24 +1513,43 @@ impl Explorer {
             return labels;
         };
         if model.path == crate::paths::home() && self.folder_sizes.is_on() {
-            let mut total = 0u64;
-            let mut pending = false;
-            for e in model.entries.iter().filter(|e| personal_item(&e.name)) {
-                if e.kind == EntryKind::File {
-                    total = total.saturating_add(e.size);
-                } else if e.kind == EntryKind::Dir {
-                    if let FolderSize::Known { bytes, .. } = self.folder_size(&e.name) {
-                        total = total.saturating_add(bytes);
-                        pending |= self.folder_sizes.partial.contains(&e.name);
-                    } else {
-                        pending = true;
+            let mut personal = 0u64;
+            let mut other = 0u64;
+            let mut pending = !model.complete;
+            let mut partial = false;
+            for e in model.entries.iter().filter(|e| arke_core::tree::parent(&e.name).is_none()) {
+                let bytes = match e.kind {
+                    EntryKind::File => e.size,
+                    EntryKind::Dir => {
+                        partial |= self.folder_sizes.partial.contains(&e.name);
+                        match self.folder_size(&e.name) {
+                            FolderSize::Known { bytes, fresh } => {
+                                pending |= !fresh;
+                                bytes
+                            }
+                            FolderSize::Computing => {
+                                pending = true;
+                                continue;
+                            }
+                            FolderSize::Unknown => {
+                                partial = true;
+                                continue;
+                            }
+                        }
                     }
+                    _ => continue,
+                };
+                if personal_item(&e.name) {
+                    personal = personal.saturating_add(bytes);
+                } else {
+                    other = other.saturating_add(bytes);
                 }
             }
+            let state = if pending { "…" } else if partial { " (partial)" } else { "" };
             labels.push(format!(
-                "My files {}{}",
-                format_size(total),
-                if pending { " (partial)" } else { "" }
+                "Home {}{} · My files {} · Library, apps & hidden {}",
+                format_size(personal.saturating_add(other)), state,
+                format_size(personal), format_size(other),
             ));
         }
         if self.folder_sizes.dir.as_ref() == Some(&model.path)

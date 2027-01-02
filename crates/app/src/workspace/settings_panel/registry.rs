@@ -1417,7 +1417,7 @@ pub(super) static ROWS: &[Row] = &[
         "settings.sidebar_follow",
         tabs_sidebar::sidebar_follow,
     )
-    .words(&["this pc", "tree"])
+    .words(&["this pc", "expand", "collapse", "tree", "navigation"])
     .holds(on_off!(sidebar_follow)),
     #[cfg(target_os = "macos")]
     Row::new(

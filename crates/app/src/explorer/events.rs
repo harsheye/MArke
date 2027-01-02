@@ -208,8 +208,10 @@ impl Explorer {
             AppEvent::ExtractProgress { job, progress } => {
                 self.handle_extract_progress(job, progress, cx);
             }
-            AppEvent::FolderSize { dir, name, bytes } => {
-                self.handle_folder_size(&dir, name, bytes, cx);
+            AppEvent::FolderSize { dir, name, bytes, progress, scan } => {
+                if !scan.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.handle_folder_size(&dir, name, bytes, progress, cx);
+                }
             }
             AppEvent::AskedFolderSize { dir, name, bytes } => {
                 self.handle_asked_size(&dir, name, bytes, cx);

@@ -1170,6 +1170,7 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::redraw::drawing(cx.entity_id());
+        self.sync_follow_setting(cx);
         self.window_scale.set(window.scale_factor());
         // The layout editor open: the places' rows note where they are, to slide when the
         // sections change order.

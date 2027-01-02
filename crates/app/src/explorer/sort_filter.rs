@@ -148,6 +148,10 @@ impl Explorer {
     /// sizes change or when the list changes, since listings from the service carry no folder
     /// sizes.
     pub(super) fn ensure_sorted(&mut self, cx: &mut Context<Self>) {
+        self.ensure_sorted_inner(false, cx);
+    }
+
+    fn ensure_sorted_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
         let Some(model) = &self.model else { return };
         let want = self
             .sort
@@ -206,16 +210,27 @@ impl Explorer {
             .resort
             .sizes
             .is_some_and(|o| (o.0, o.1) != (model.generation, model.version));
-        if only_sizes
+        if !immediate && only_sizes
             && self.sort.uses(SortColumn::Size)
             && !listing_changed
             && self.folder_sizes.computing()
         {
-            // Folder sizes are still coming in: the rows keep their places (sizes fill in where
-            // they are) and the list reorders once, when the last one is known. Reordering as
-            // each arrived made the rows jump around under the pointer. Not when the listing
-            // changed meanwhile (a fresh listing knows no folder sizes, so its folders come in
-            // name order): that sorts once now with the sizes known so far.
+            if !cfg!(target_os = "macos") {
+                return;
+            }
+            // Let a running sort finish. Its completion checks for newer sizes.
+            if self.resort.inflight.is_some() {
+                return;
+            }
+            if self.resort.size_refresh.is_none() {
+                self.resort.size_refresh = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.ensure_sorted_inner(true, cx);
+                        this.resort.size_refresh = None;
+                    });
+                }));
+            }
             return;
         }
         let spec = list_sort;

@@ -700,3 +700,61 @@ fn mac_live_sort_across_files_and_folders(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_progress_reorders_before_last_folder_finishes(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir("/sizes", vec![dir("slow"), dir("a-small"), dir("z-big")]);
+    for (name, bytes) in [("slow", 500), ("a-small", 1), ("z-big", 900)] {
+        let path = format!("/sizes/{name}");
+        fs.insert_dir(&path, vec![file("data", bytes)]);
+        fs.hang(path);
+    }
+    let shell = Arc::new(FakeShell::default());
+    shell.local_disks.lock().push(PathBuf::from("/"));
+    let (view, cx) = setup(cx, Arc::clone(&fs), shell, "/sizes");
+    wait_until(cx, &view, "load", loaded("/sizes"));
+    view.update(cx, |v, cx| v.set_sort(SortSpec::by(SortColumn::Size, false, true), cx));
+    wait_until_ticking(cx, &view, "initial size sort", |v| {
+        v.folder_sizes_pending() == 3
+            && v.model.as_ref().unwrap().sorted_by.column == SortColumn::Size
+    });
+    fs.release(Path::new("/sizes/a-small"));
+    fs.release(Path::new("/sizes/z-big"));
+    wait_until_ticking(cx, &view, "live size order", |v| {
+        v.folder_sizes_pending() == 1 && names(v) == ["z-big", "a-small", "slow"]
+    });
+    fs.release(Path::new("/sizes/slow"));
+    wait_until_ticking(cx, &view, "final size order", |v| {
+        !v.folder_sizes_computing() && names(v) == ["z-big", "slow", "a-small"]
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn mac_home_sizes_include_library_apps_and_dot_folders(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let home = crate::paths::home();
+    let path = home.to_str().unwrap();
+    let items = [("Library", 38), ("Applications", 1), (".cache", 10), ("Pictures", 70)];
+    fs.insert_dir(path, items.iter().map(|(name, _)| dir(name)).collect());
+    for (name, bytes) in items {
+        fs.insert_dir(home.join(name), vec![file("data", bytes)]);
+    }
+    let shell = Arc::new(FakeShell::default());
+    shell.local_disks.lock().push(PathBuf::from("/"));
+    let (view, cx) = setup(cx, fs, shell, path);
+    wait_until_ticking(cx, &view, "home sizes", |v| {
+        items.iter().all(|(name, expected)| matches!(
+            v.folder_size(name),
+            crate::explorer::FolderSize::Known { bytes, fresh: true } if bytes == *expected
+        ))
+    });
+    view.update(cx, |v, cx| v.set_sort(SortSpec::by(SortColumn::Size, false, true), cx));
+    wait_until_ticking(cx, &view, "home size order", |v| {
+        names(v) == ["Pictures", "Library", ".cache", "Applications"]
+    });
+    let status = view.update(cx, |v, cx| v.status_line(cx)).unwrap();
+    assert!(status.contains("Home 119 B · My files 70 B · Library, apps & hidden 49 B"), "{status}");
+}
